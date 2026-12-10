@@ -1,6 +1,5 @@
-import { canonicalizeIpAddress } from '@dcl/rate-limiter-component'
 import { EnvironmentConfig } from '../../Environment'
-import { splitByCommaTrimAndRemoveEmptyElements } from '../config-helpers'
+import { parseIpAllowlist, splitByCommaTrimAndRemoveEmptyElements } from '../config-helpers'
 import { AppComponents } from '../../types'
 import { IDeploymentExemptionsComponent } from './types'
 
@@ -18,17 +17,11 @@ export function createDeploymentExemptions(
   const { env, logs } = components
   const logger = logs.getLogger('deployment-exemptions')
 
-  const trustedSources = new Set<string>()
-  for (const entry of splitByCommaTrimAndRemoveEmptyElements(
-    env.getConfig<string>(EnvironmentConfig.TRUSTED_DEPLOYER_IPS)
-  )) {
-    const ip = canonicalizeIpAddress(entry)
-    if (ip === null) {
-      logger.warn(`Ignoring invalid entry in TRUSTED_DEPLOYER_IPS: "${entry}" is not an IP address`)
-      continue
-    }
-    trustedSources.add(ip)
-  }
+  const trustedSources = parseIpAllowlist(
+    env.getConfig<string>(EnvironmentConfig.TRUSTED_DEPLOYER_IPS),
+    'TRUSTED_DEPLOYER_IPS',
+    logger
+  )
 
   const exemptDeployers = new Set<string>()
   for (const entry of splitByCommaTrimAndRemoveEmptyElements(

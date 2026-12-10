@@ -17,7 +17,7 @@ import {
   EnvironmentConfig
 } from '../../../src/Environment'
 import { metricsDeclaration } from '../../../src/metrics'
-import { withClientIpExemption } from '../../../src/controllers/sync-peer-exemption'
+import { withClientIpExemption } from '../../../src/controllers/client-ip-exemption'
 import { GlobalContext } from '../../../src/types'
 
 /** What the limiter reads off the context, which is far less than a routed request carries. */

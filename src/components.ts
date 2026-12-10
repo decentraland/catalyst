@@ -7,7 +7,7 @@ import { createServerComponent, instrumentHttpServerWithPromClientRegistry } fro
 import { createJobComponent } from '@dcl/job-component'
 import { createInMemoryCacheComponent } from '@dcl/memory-cache-component'
 import { createMetricsComponent } from '@dcl/metrics'
-import { canonicalizeIpAddress, createRateLimiterComponent } from '@dcl/rate-limiter-component'
+import { createRateLimiterComponent } from '@dcl/rate-limiter-component'
 import { EthAddress } from '@dcl/schemas'
 import { createJobQueue, createSynchronizer } from '@dcl/snapshots-fetcher'
 import { createTracedFetcherComponent } from '@dcl/traced-fetch-component'
@@ -58,7 +58,7 @@ import { createSystemProperties } from './adapters/system-properties'
 // =============================================================================
 import { createActiveEntitiesComponent } from './logic/active-entities'
 import { createBatchDeployerComponent } from './logic/batch-deployer'
-import { splitByCommaTrimAndRemoveEmptyElements } from './logic/config-helpers'
+import { parseIpAllowlist, splitByCommaTrimAndRemoveEmptyElements } from './logic/config-helpers'
 import { createCrypto } from './logic/crypto'
 import { createContentCluster, createCustomDAOSource, createDAOSource } from './logic/peer-cluster'
 import { createDeploymentsComponent, retryFailedDeploymentExecution } from './logic/deployments'
@@ -583,19 +583,11 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   // loud warning rather than failing boot: a typo'd exemption should not take the whole node down,
   // but it must not fail silently either, since a dropped entry means that peer's next sync gets
   // throttled instead of exempted.
-  const trustedSyncPeerIps: ReadonlySet<string> = (() => {
-    const raw = splitByCommaTrimAndRemoveEmptyElements(env.getConfig<string>(EnvironmentConfig.TRUSTED_SYNC_PEER_IPS))
-    const canonical = new Set<string>()
-    for (const entry of raw) {
-      const ip = canonicalizeIpAddress(entry)
-      if (ip === null) {
-        rateLimiterLogger.warn(`Ignoring invalid entry in TRUSTED_SYNC_PEER_IPS: "${entry}" is not an IP address`)
-        continue
-      }
-      canonical.add(ip)
-    }
-    return canonical
-  })()
+  const trustedSyncPeerIps: ReadonlySet<string> = parseIpAllowlist(
+    env.getConfig<string>(EnvironmentConfig.TRUSTED_SYNC_PEER_IPS),
+    'TRUSTED_SYNC_PEER_IPS',
+    rateLimiterLogger
+  )
 
   const buildInfo = {
     version: CURRENT_VERSION,

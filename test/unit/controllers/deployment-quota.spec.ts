@@ -100,6 +100,7 @@ describe('when counting POST /entities requests against the daily quota', () => 
   let warn: jest.Mock
   let isTrustedSource: jest.Mock
   let isExemptDeployer: jest.Mock
+  let increment: jest.Mock
   let wrapped: (context: Context) => Promise<IHttpServerComponent.IResponse>
   let context: Context
   let response: IHttpServerComponent.IResponse | undefined
@@ -112,11 +113,13 @@ describe('when counting POST /entities requests against the daily quota', () => 
     warn = jest.fn()
     isTrustedSource = jest.fn().mockReturnValue(false)
     isExemptDeployer = jest.fn((address: string) => address.toLowerCase() === EXEMPT_SIGNER)
+    increment = jest.fn()
     wrapped = withDeploymentQuota<Context>(
       {
         deploymentQuota: { assertAvailable, consume },
         deploymentExemptions: { isTrustedSource, isExemptDeployer },
         logs: { getLogger: () => ({ warn, info: jest.fn(), error: jest.fn(), debug: jest.fn(), log: jest.fn() }) },
+        metrics: { increment },
         env: buildEnv()
       } as any,
       handler
@@ -343,6 +346,10 @@ describe('when counting POST /entities requests against the daily quota', () => 
     it('should handle it without counting it', () => {
       expect({ counted: consume.mock.calls.length, status: response?.status }).toEqual({ counted: 0, status: 200 })
     })
+
+    it('should record it as exempted by its source', () => {
+      expect(increment).toHaveBeenCalledWith('dcl_deployment_limit_exemptions_total', { exemption: 'source' })
+    })
   })
 
   describe('and a partial batch from a trusted source creates its upload', () => {
@@ -431,12 +438,34 @@ describe('when counting POST /entities requests against the daily quota', () => 
       it('should not count it', () => {
         expect({ counted: consume.mock.calls.length, status: response?.status }).toEqual({ counted: 0, status: 200 })
       })
+
+      it('should record it as exempted by its signer', () => {
+        expect(increment).toHaveBeenCalledWith('dcl_deployment_limit_exemptions_total', { exemption: 'deployer' })
+      })
+    })
+
+    describe('and the source spent its quota', () => {
+      beforeEach(async () => {
+        assertAvailable.mockRejectedValueOnce(new DeploymentQuotaExceededError(120))
+        response = await wrapped(context)
+      })
+
+      it('should answer a 429 with Retry-After without handling it', () => {
+        expect({ handled: handler.mock.calls.length, response }).toEqual({
+          handled: 0,
+          response: { status: 429, headers: { 'Retry-After': '120' }, body: { error: 'Too many requests' } }
+        })
+      })
     })
 
     describe('and the handler rejects its signature', () => {
       beforeEach(async () => {
         handler.mockResolvedValueOnce({ status: 400, body: { errors: ['The signature is invalid.'] } })
         response = await wrapped(context)
+      })
+
+      it('should not record an exemption', () => {
+        expect(increment).not.toHaveBeenCalled()
       })
 
       it('should count it once handled', () => {

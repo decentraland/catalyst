@@ -25,7 +25,7 @@ import {
 } from '../../../src/Environment'
 import { metricsDeclaration } from '../../../src/metrics'
 import { GlobalContext } from '../../../src/types'
-import { withSyncPeerExemption } from '../../../src/controllers/sync-peer-exemption'
+import { withSyncPeerExemption } from '../../../src/controllers/client-ip-exemption'
 import {
   ContentGetRateLimitConfig,
   createContentGetRateLimitMiddleware,

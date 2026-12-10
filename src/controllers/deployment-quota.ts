@@ -8,7 +8,7 @@ import { InvalidRequestError } from './errors'
 import { extractAuthChain } from './handlers/create-entity-handler'
 
 type QuotaComponents = Pick<AppComponents, 'deploymentQuota' | 'deploymentExemptions' | 'env'>
-type CountingComponents = Pick<AppComponents, 'deploymentQuota' | 'deploymentExemptions' | 'env' | 'logs'>
+type CountingComponents = Pick<AppComponents, 'deploymentQuota' | 'deploymentExemptions' | 'env' | 'logs' | 'metrics'>
 
 /** The daily quota's state for a partial batch, shared with the handler. */
 export type PartialQuotaState = {
@@ -83,7 +83,7 @@ export function withDeploymentQuota<Ctx extends FormDataContext<object>>(
   components: CountingComponents,
   handler: (context: Ctx) => Promise<IHttpServerComponent.IResponse>
 ): (context: Ctx) => Promise<IHttpServerComponent.IResponse> {
-  const { deploymentQuota, deploymentExemptions, logs } = components
+  const { deploymentQuota, deploymentExemptions, logs, metrics } = components
   const logger = logs.getLogger('deployment-quota')
   const sourceOf = createClientSourceResolver(components)
 
@@ -141,19 +141,41 @@ export function withDeploymentQuota<Ctx extends FormDataContext<object>>(
       throw error
     }
     if (countsCreation() || (response.status === 400 && !state.admitted)) await countSettled(source)
+    else if (state.created && waiver?.waived) recordExemption('deployer')
     return response
   }
 
-  // Counted once settled unless the handler verified the exempt signer and newly deployed.
+  // Records a request that skipped the quota, so a leaked exemption shows up.
+  function recordExemption(exemption: 'source' | 'deployer'): void {
+    metrics.increment('dcl_deployment_limit_exemptions_total', { exemption })
+  }
+
+  // Bypasses the quota for a trusted source.
+  async function handleTrusted(context: Ctx): Promise<IHttpServerComponent.IResponse> {
+    recordExemption('source')
+    return handler(context)
+  }
+
+  // Counted once settled unless the handler verified the exempt signer and newly deployed. The claim is
+  // unverified until then, so a spent source is still turned away before the handler runs.
   async function handleExemptClaim(
     context: Ctx,
     source: string,
     waiver: SignerQuotaWaiver
   ): Promise<IHttpServerComponent.IResponse> {
     try {
+      await deploymentQuota.assertAvailable(source)
+    } catch (error) {
+      if (error instanceof DeploymentQuotaExceededError) {
+        return quotaExceededResponse(error)
+      }
+      throw error
+    }
+    try {
       return await handler(context)
     } finally {
-      if (!waiver.waived) await countSettled(source)
+      if (waiver.waived) recordExemption('deployer')
+      else await countSettled(source)
     }
   }
 
@@ -162,13 +184,13 @@ export function withDeploymentQuota<Ctx extends FormDataContext<object>>(
     const trusted = deploymentExemptions.isTrustedSource(source)
     const isPartial = context.formData.fields.partial?.value === 'true'
     if (isPartial) {
-      return trusted ? handler(context) : handlePartial(context, source)
+      return trusted ? handleTrusted(context) : handlePartial(context, source)
     }
     // Otherwise the query flag would carry a regular deployment past the pre-body quota check.
     if (isDeclaredPartial(context)) {
       throw new InvalidRequestError("The 'partial=true' query parameter requires the 'partial=true' form field")
     }
-    if (trusted) return handler(context)
+    if (trusted) return handleTrusted(context)
     const waiver = claimWaiver(context)
     if (waiver) return handleExemptClaim(context, source, waiver)
     try {
