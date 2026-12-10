@@ -105,7 +105,11 @@ function stageCompletingBatch(mocks: Mocks): Promise<StageDeploymentResult> {
       deleteByEntityId: jest.fn()
     },
     contentFilesRepository: { findPublishedHashes: jest.fn().mockResolvedValue(new Set()) },
-    contentLocks: { withRead: (fn: () => Promise<unknown>) => fn() }
+    contentLocks: { withRead: (fn: () => Promise<unknown>) => fn() },
+    deploymentExemptions: {
+      isTrustedSource: jest.fn().mockReturnValue(false),
+      isExemptDeployer: jest.fn().mockReturnValue(false)
+    }
   } as any)
   return partialDeployments.stageDeployment({
     entityId: ENTITY_ID,

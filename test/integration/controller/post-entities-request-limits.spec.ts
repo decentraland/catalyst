@@ -13,6 +13,7 @@ const DAILY_QUOTA = 2
 const CLIENT_IP_HEADER = 'x-test-client-ip'
 const UPLOADS_PER_SOURCE = 2
 const ACCOUNT_BUDGET_BYTES = 20_000
+const TRUSTED_DEPLOYER_IP = '203.0.113.200'
 
 function uniqueContents(count: number): Record<string, Buffer> {
   // Storage is content-addressed and survives resetServer, so each run needs unique bytes.
@@ -32,6 +33,7 @@ function oversizedContents(): Record<string, Buffer> {
 describe('Integration - POST /entities request limits', () => {
   let server: TestProgram
   let identity: IdentityType
+  let exemptIdentity: IdentityType
 
   // Each case posts from its own client IP, so the per-IP buckets don't leak between cases.
   async function postFrom(clientIp: string, form: FormData, query = ''): Promise<number> {
@@ -77,7 +79,10 @@ describe('Integration - POST /entities request limits', () => {
   }
 
   beforeAll(async () => {
+    exemptIdentity = createIdentity()
     server = await createDefaultServer({
+      [EnvironmentConfig.TRUSTED_DEPLOYER_IPS]: TRUSTED_DEPLOYER_IP,
+      [EnvironmentConfig.EXEMPT_DEPLOYER_ADDRESSES]: exemptIdentity.address,
       [EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_MAX]: BURST_LIMIT,
       [EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_MAX]: DAILY_QUOTA,
       [EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER]: CLIENT_IP_HEADER,
@@ -414,6 +419,81 @@ describe('Integration - POST /entities request limits', () => {
 
     it('should reject it with a 400 without deploying it', () => {
       expect({ status, deployed }).toEqual({ status: 400, deployed: false })
+    })
+  })
+  describe('when a trusted deployer IP sends more regular deployments than the burst limit and the daily quota', () => {
+    let statuses: number[]
+
+    beforeEach(async () => {
+      statuses = []
+      for (let i = 0; i <= BURST_LIMIT; i++) {
+        const deployment = await prepareSceneDeployment([`${200 + i},200`], uniqueContents(1), identity)
+        const keys = [deployment.entityId, ...deployment.contentHashes]
+        statuses.push(await postFrom(TRUSTED_DEPLOYER_IP, buildPartialForm(deployment, keys, false)))
+      }
+    })
+
+    it('should deploy every one of them', () => {
+      expect(statuses).toEqual(Array(BURST_LIMIT + 1).fill(200))
+    })
+  })
+
+  describe('when an exempt signer sends more regular deployments than the daily quota', () => {
+    let statuses: number[]
+
+    beforeEach(async () => {
+      statuses = []
+      for (let i = 0; i <= DAILY_QUOTA; i++) {
+        const deployment = await prepareSceneDeployment([`${210 + i},210`], uniqueContents(1), exemptIdentity)
+        const keys = [deployment.entityId, ...deployment.contentHashes]
+        statuses.push(await postFrom('203.0.113.201', buildPartialForm(deployment, keys, false)))
+      }
+    })
+
+    it('should deploy every one of them', () => {
+      expect(statuses).toEqual(Array(DAILY_QUOTA + 1).fill(200))
+    })
+  })
+
+  describe('when a source claims an exempt signer with invalid signatures', () => {
+    let rejected: number[]
+    let status: number
+
+    beforeEach(async () => {
+      jest
+        .spyOn(server.components.crypto, 'validateSignature')
+        .mockResolvedValue({ ok: false, message: 'Invalid signer' })
+      rejected = []
+      for (let i = 0; i < DAILY_QUOTA; i++) {
+        const deployment = await prepareSceneDeployment([`${220 + i},220`], uniqueContents(1), exemptIdentity)
+        const keys = [deployment.entityId, ...deployment.contentHashes]
+        rejected.push(await postFrom('203.0.113.202', buildPartialForm(deployment, keys, false)))
+      }
+      makeNoopValidator(server.components)
+      const deployment = await prepareSceneDeployment(['225,220'], uniqueContents(1), identity)
+      const keys = [deployment.entityId, ...deployment.contentHashes]
+      status = await postFrom('203.0.113.202', buildPartialForm(deployment, keys, false))
+    })
+
+    it('should count the claims against its daily quota', () => {
+      expect({ rejected, status }).toEqual({ rejected: Array(DAILY_QUOTA).fill(400), status: 429 })
+    })
+  })
+
+  describe('when an exempt signer creates more partial uploads than the daily quota', () => {
+    let statuses: number[]
+
+    beforeEach(async () => {
+      statuses = []
+      for (let i = 0; i <= DAILY_QUOTA; i++) {
+        const deployment = await prepareSceneDeployment([`${230 + i},230`], uniqueContents(2), exemptIdentity)
+        const [firstBatch] = partialBatches(deployment)
+        statuses.push(await postFrom('203.0.113.203', buildPartialForm(deployment, firstBatch), '?partial=true'))
+      }
+    })
+
+    it('should accept every one of them', () => {
+      expect(statuses).toEqual(Array(DAILY_QUOTA + 1).fill(202))
     })
   })
 })

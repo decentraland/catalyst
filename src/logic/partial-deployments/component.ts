@@ -192,6 +192,7 @@ export function createPartialDeployments(
     | 'contentFilesRepository'
     | 'contentLocks'
     | 'deploymentMemoryBudget'
+    | 'deploymentExemptions'
   >,
   options: { expiredUploadsPerPage?: number } = {}
 ): IPartialDeployments {
@@ -209,7 +210,8 @@ export function createPartialDeployments(
     pendingDeploymentsRepository,
     contentFilesRepository,
     contentLocks,
-    deploymentMemoryBudget
+    deploymentMemoryBudget,
+    deploymentExemptions
   } = components
   const logger = logs.getLogger('partial-deployments')
   const pendingDeploymentTtlMs = env.getConfig<number>(EnvironmentConfig.PENDING_DEPLOYMENT_TTL)
@@ -492,7 +494,10 @@ export function createPartialDeployments(
         createdAt = existing.createdAt.getTime()
         return
       }
-      if ((await pendingDeploymentsRepository.countByDeployer(tx, deployerAddress)) >= maxPendingPerDeployer) {
+      if (
+        !deploymentExemptions.isExemptDeployer(deployerAddress) &&
+        (await pendingDeploymentsRepository.countByDeployer(tx, deployerAddress)) >= maxPendingPerDeployer
+      ) {
         throw await quotaExceeded(
           tx,
           `Too many partial uploads in progress for this account (max ${maxPendingPerDeployer}). Complete an upload or wait for expired uploads to be cleaned up.`,
@@ -548,29 +553,33 @@ export function createPartialDeployments(
     }
     // Nothing is charged to an upload past its deadline.
     assertLiveUntil(expiresAt)
-    // Committed on its own, before admission: the batch was received and processed even if it is then
-    // rejected, so repeating rejected batches can't escape the rate limit.
-    const rateWindow = await pendingDeploymentsRepository.addIncomingBytes(
-      database,
-      upload.deployerAddress,
-      incomingBytes
-    )
-    // No window can ever admit this batch, so retrying it can't help.
-    if (BigInt(incomingBytes) > bytesPerMinute) {
-      throw new InvalidPartialDeploymentError([
-        `This batch is ${incomingBytes} bytes, over the partial upload byte rate limit of ${bytesPerMinute} bytes per minute. Send it in smaller batches.`
-      ])
-    }
-    if (rateWindow.bytes > bytesPerMinute) {
-      const retryAfterSeconds = Math.max(1, Math.ceil(rateWindow.endsInMs / 1000))
-      throw new InvalidPartialDeploymentError(
-        [
-          `Partial upload byte rate exceeded for this account: ${rateWindow.bytes} bytes in the current one-minute window, max ${bytesPerMinute}. Retry in ${retryAfterSeconds} s.`
-        ],
-        429,
-        retryAfterSeconds,
-        'bytes_per_minute'
+    // Exempt accounts skip the per-account byte rate and staged-bytes budget, not the server-wide one.
+    const isExempt = deploymentExemptions.isExemptDeployer(upload.deployerAddress)
+    if (!isExempt) {
+      // Committed on its own, before admission: the batch was received and processed even if it is then
+      // rejected, so repeating rejected batches can't escape the rate limit.
+      const rateWindow = await pendingDeploymentsRepository.addIncomingBytes(
+        database,
+        upload.deployerAddress,
+        incomingBytes
       )
+      // No window can ever admit this batch, so retrying it can't help.
+      if (BigInt(incomingBytes) > bytesPerMinute) {
+        throw new InvalidPartialDeploymentError([
+          `This batch is ${incomingBytes} bytes, over the partial upload byte rate limit of ${bytesPerMinute} bytes per minute. Send it in smaller batches.`
+        ])
+      }
+      if (rateWindow.bytes > bytesPerMinute) {
+        const retryAfterSeconds = Math.max(1, Math.ceil(rateWindow.endsInMs / 1000))
+        throw new InvalidPartialDeploymentError(
+          [
+            `Partial upload byte rate exceeded for this account: ${rateWindow.bytes} bytes in the current one-minute window, max ${bytesPerMinute}. Retry in ${retryAfterSeconds} s.`
+          ],
+          429,
+          retryAfterSeconds,
+          'bytes_per_minute'
+        )
+      }
     }
     await database.transaction(async (tx) => {
       // One short global critical section makes both aggregate budgets atomic; no storage I/O under it.
@@ -583,14 +592,15 @@ export function createPartialDeployments(
         throw new InvalidPartialDeploymentError(['Deployment failed: The deployment is too big.'])
       }
       // An upload larger than a budget on its own never fits, however much the others free.
-      const uploadBudget = accountBytes < globalBytes ? accountBytes : globalBytes
+      const isAccountBound = !isExempt && accountBytes < globalBytes
+      const uploadBudget = isAccountBound ? accountBytes : globalBytes
       if (totals.upload > uploadBudget) {
-        const limit = accountBytes < globalBytes ? 'per-account' : 'server'
+        const limit = isAccountBound ? 'per-account' : 'server'
         throw new InvalidPartialDeploymentError([
           `This upload needs ${totals.upload} bytes of partial upload storage, over the ${limit} budget of ${uploadBudget} bytes.`
         ])
       }
-      if (totals.account > accountBytes) {
+      if (!isExempt && totals.account > accountBytes) {
         throw await quotaExceeded(
           tx,
           `Partial upload storage budget exceeded for this account: ${totals.account} bytes staged with this batch, max ${accountBytes}. Complete uploads or wait for cleanup.`,
@@ -776,7 +786,11 @@ export function createPartialDeployments(
     if (!pending && (await deploymentsRepository.hasNewerDeploymentOnPointers(database, entity))) {
       throw newerEntity()
     }
-    if (deployer.isRateLimited(entity.type, entity.pointers)) {
+    // The handler verified this chain, so its signer can be trusted for the exemption.
+    if (
+      !deploymentExemptions.isExemptDeployer(deployerAddress) &&
+      deployer.isRateLimited(entity.type, entity.pointers)
+    ) {
       // The deployment holding the limit may be a newer entity that overtook this upload, which never clears.
       if (pending && (await deploymentsRepository.hasNewerDeploymentOnPointers(database, entity))) {
         await releaseUnlocked(entityId)

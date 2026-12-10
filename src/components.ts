@@ -64,6 +64,7 @@ import { createContentCluster, createCustomDAOSource, createDAOSource } from './
 import { createDeploymentsComponent, retryFailedDeploymentExecution } from './logic/deployments'
 import { createDeploymentService } from './logic/deployment-service'
 import { createPartialDeployments } from './logic/partial-deployments'
+import { createDeploymentExemptions } from './logic/deployment-exemptions'
 import { createPendingDeploymentsRepository } from './adapters/pending-deployments-repository'
 import { createEntities } from './logic/entities'
 import { createGarbageCollectionComponent } from './logic/garbage-collection'
@@ -256,6 +257,8 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   // ---------------------------------------------------------------------------
   // 8. Deploy pipeline
   // ---------------------------------------------------------------------------
+  // Trusted client IPs and signer wallets exempt from the POST /entities deployment limits.
+  const deploymentExemptions = createDeploymentExemptions({ env, logs })
   const deployer = createDeploymentService({
     metrics,
     storage,
@@ -271,7 +274,8 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     deploymentsRepository,
     contentFilesRepository,
     pendingDeploymentsRepository,
-    entities
+    entities,
+    deploymentExemptions
   })
 
   // Bounds regular deployments' files and partial batches' entity files read into memory.
@@ -290,7 +294,8 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     pendingDeploymentsRepository,
     contentFilesRepository,
     contentLocks,
-    deploymentMemoryBudget
+    deploymentMemoryBudget,
+    deploymentExemptions
   })
 
   // ---------------------------------------------------------------------------
@@ -645,6 +650,7 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     rateLimiter,
     rateLimitStore,
     deploymentQuota,
+    deploymentExemptions,
     trustedSyncPeerIps,
     sequentialExecutor,
     // Stopped after the server: stop runs in reverse key order.

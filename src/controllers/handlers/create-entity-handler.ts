@@ -18,7 +18,7 @@ import { FormHandlerContextWithPath, SpooledFile } from '../../types'
 import { InvalidRequestError, ServiceUnavailableError } from '../errors'
 import { RequestArrivalContext } from '../request-arrival'
 import { SPOOL_UNAVAILABLE_MESSAGE, UPLOAD_UNAVAILABLE_RETRY_AFTER_SECONDS } from '../multipart'
-import { PartialQuotaContext } from '../deployment-quota'
+import { PartialQuotaContext, SignerQuotaWaiverContext } from '../deployment-quota'
 
 /** Body of a 202 response to a partial deployment request: the content hashes not yet on the server. */
 type PostEntity202 = { missing: string[] }
@@ -61,7 +61,8 @@ export async function createEntity(
     '/entities'
   > &
     RequestArrivalContext &
-    PartialQuotaContext
+    PartialQuotaContext &
+    SignerQuotaWaiverContext
 ): Promise<Response> {
   const { metrics, deployer, partialDeployments, logs, contentLocks, deploymentMemoryBudget, crypto } =
     context.components
@@ -189,8 +190,10 @@ export async function createEntity(
       // A batch without a readable entity file is a resume, whose storage read-back needs a chain valid now.
       const signatureDate = read && !isInvalidDeployment(read) ? read.entity.timestamp : Date.now()
       const signatureError = await checkSignature(authChain, signatureDate)
+      if (signatureError) return signatureError
+      if (context.signerQuotaWaiver) context.signerQuotaWaiver.waived = true
       // Staging takes the content lock itself, only for storage and publication.
-      return signatureError ?? (await stagePartialBatch(authChain, entityFile))
+      return await stagePartialBatch(authChain, entityFile)
     } finally {
       memoryLease?.release()
     }
@@ -341,6 +344,8 @@ export async function createEntity(
       const deploymentResult = await deployer.deployEntity(deployFiles, entityId, auditInfo, DeploymentContext.LOCAL)
 
       if (isSuccessfulDeployment(deploymentResult)) {
+        // Signed and newly deployed: an exempt signer's claim is verified.
+        if (context.signerQuotaWaiver) context.signerQuotaWaiver.waived = true
         metrics.increment('dcl_deployments_endpoint_counter', { kind: 'success' })
         logger.info(`POST /entities - Deployment successful`, { entityId, ethAddress, userAgent })
         return {
@@ -431,7 +436,8 @@ function requireString(val: string): string {
   return val
 }
 
-function extractAuthChain(fields: Record<string, Field>): AuthLink[] | undefined {
+/** Parses the auth chain fields, unvalidated; throws InvalidRequestError when malformed. */
+export function extractAuthChain(fields: Record<string, Field>): AuthLink[] | undefined {
   if (fields[`authChain`]) {
     let parsed: unknown
     try {

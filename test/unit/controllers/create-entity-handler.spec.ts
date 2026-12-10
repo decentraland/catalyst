@@ -374,4 +374,132 @@ describe('when creating an entity from spooled upload files', () => {
       })
     })
   })
+  describe('and it is a regular deployment claiming an exempt signer', () => {
+    let context: Context
+    let validateSignature: jest.Mock
+    let status: number
+
+    beforeEach(() => {
+      validateSignature = jest.fn().mockResolvedValue({ ok: true })
+      context = buildContext(files, false, {
+        deployer: { deployEntity, getDeployedEntityTimestamp, readDeployment },
+        deploymentMemoryBudget,
+        partialDeployments: {},
+        crypto: { validateSignature }
+      })
+      context.signerQuotaWaiver = { waived: false }
+    })
+
+    describe('and its signature is valid and it is newly deployed', () => {
+      beforeEach(async () => {
+        status = (await createEntity(context)).status
+      })
+
+      it('should waive its quota count', () => {
+        expect({ status, waiver: context.signerQuotaWaiver }).toEqual({ status: 200, waiver: { waived: true } })
+      })
+    })
+
+    describe('and its signature is invalid', () => {
+      beforeEach(async () => {
+        validateSignature.mockResolvedValueOnce({ ok: false, message: 'Invalid signer' })
+        status = (await createEntity(context)).status
+      })
+
+      it('should reject it without waiving its quota count', () => {
+        expect({ status, waiver: context.signerQuotaWaiver }).toEqual({ status: 400, waiver: { waived: false } })
+      })
+    })
+
+    describe('and the entity is already deployed', () => {
+      beforeEach(async () => {
+        getDeployedEntityTimestamp.mockResolvedValueOnce(1234)
+        status = (await createEntity(context)).status
+      })
+
+      it('should answer the replay without waiving its quota count', () => {
+        expect({ status, waiver: context.signerQuotaWaiver }).toEqual({ status: 200, waiver: { waived: false } })
+      })
+    })
+
+    describe('and the deployment fails validation', () => {
+      beforeEach(async () => {
+        deployEntity.mockResolvedValueOnce({ errors: ['The deployment is too big.'] })
+        status = (await createEntity(context)).status
+      })
+
+      it('should reject it without waiving its quota count', () => {
+        expect({ status, waiver: context.signerQuotaWaiver }).toEqual({ status: 400, waiver: { waived: false } })
+      })
+    })
+  })
+
+  describe('and it is a partial batch claiming an exempt signer', () => {
+    let context: Context
+    let validateSignature: jest.Mock
+    let isLiveUploadOf: jest.Mock
+    let status: number
+
+    beforeEach(() => {
+      validateSignature = jest.fn().mockResolvedValue({ ok: true })
+      isLiveUploadOf = jest.fn().mockResolvedValue(false)
+      context = buildContext(files, true, {
+        deployer: { deployEntity, getDeployedEntityTimestamp, readDeployment },
+        deploymentMemoryBudget,
+        partialDeployments: { stageDeployment, isLiveUploadOf },
+        crypto: { validateSignature }
+      })
+      context.signerQuotaWaiver = { waived: false }
+      context.partialQuota = { admitted: false, created: false }
+    })
+
+    describe('and its signature is valid', () => {
+      beforeEach(async () => {
+        status = (await createEntity(context)).status
+      })
+
+      it('should stage it and waive its quota count', () => {
+        expect({ status, waiver: context.signerQuotaWaiver }).toEqual({ status: 202, waiver: { waived: true } })
+      })
+    })
+
+    describe('and the source spent its quota', () => {
+      beforeEach(() => {
+        context.partialQuota!.exhaustedRetryAfterSeconds = 120
+      })
+
+      beforeEach(async () => {
+        status = (await createEntity(context)).status
+      })
+
+      it('should turn it away with a 429 without checking its signature or staging it', () => {
+        expect({
+          status,
+          verified: validateSignature.mock.calls.length,
+          staged: stageDeployment.mock.calls.length
+        }).toEqual({ status: 429, verified: 0, staged: 0 })
+      })
+    })
+  })
+
+  describe('and it is a partial batch for a new upload from a source that spent its quota', () => {
+    let context: Context
+    let isLiveUploadOf: jest.Mock
+    let status: number
+
+    beforeEach(async () => {
+      isLiveUploadOf = jest.fn().mockResolvedValue(false)
+      context = buildContext(files, true, {
+        deployer: { deployEntity, getDeployedEntityTimestamp, readDeployment },
+        deploymentMemoryBudget,
+        partialDeployments: { stageDeployment, isLiveUploadOf }
+      })
+      context.partialQuota = { admitted: false, created: false, exhaustedRetryAfterSeconds: 120 }
+      status = (await createEntity(context)).status
+    })
+
+    it('should turn it away with a 429 without staging it', () => {
+      expect({ status, staged: stageDeployment.mock.calls.length }).toEqual({ status: 429, staged: 0 })
+    })
+  })
 })

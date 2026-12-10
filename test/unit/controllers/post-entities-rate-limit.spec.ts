@@ -17,6 +17,7 @@ import {
   EnvironmentConfig
 } from '../../../src/Environment'
 import { metricsDeclaration } from '../../../src/metrics'
+import { withClientIpExemption } from '../../../src/controllers/sync-peer-exemption'
 import { GlobalContext } from '../../../src/types'
 
 /** What the limiter reads off the context, which is far less than a routed request carries. */
@@ -364,6 +365,78 @@ describe('when the catalyst sits behind a proxy that sets a trusted client IP he
 
     it('should limit each client separately instead of collapsing them onto the proxy address', () => {
       expect(statuses).toEqual([200, 200, 429, 200])
+    })
+  })
+})
+
+describe('when a trusted deployer IP posts entities through the exempted rate limit middleware', () => {
+  const TRUSTED_IP = '203.0.113.50'
+  let middleware: IHttpServerComponent.IRequestHandler<RateLimitedRequestContext>
+  let next: jest.Mock
+  let statuses: number[]
+
+  const post = async (remoteAddress: string, headers: Record<string, string> = {}): Promise<number> =>
+    ((await middleware(buildContext('/entities', remoteAddress, headers), next)) as RateLimitedResponse).status
+
+  beforeEach(() => {
+    next = jest.fn().mockResolvedValue({ status: 200 })
+    const rateLimiter = createRateLimiterComponent<GlobalContext>(
+      {
+        cache: createInMemoryCacheComponent({ max: 100 }),
+        logs: createSilentLogs(),
+        metrics: createTestMetricsComponent(metricsDeclaration)
+      },
+      {
+        keyPrefix: 'catalyst-content:rl',
+        trustedClientIpHeader: 'x-real-ip',
+        buildLimitExceededResponse: () => ({ status: 429, body: { error: 'Too many requests' } })
+      }
+    )
+    middleware = withClientIpExemption(
+      rateLimiter.withRateLimitMiddleware({ name: '/entities burst', max: 2, windowSeconds: 60 }),
+      (ip) => ip === TRUSTED_IP,
+      'x-real-ip'
+    )
+    statuses = []
+  })
+
+  afterEach(() => {
+    jest.resetAllMocks()
+  })
+
+  describe('and it arrives through the proxy past the burst limit', () => {
+    beforeEach(async () => {
+      for (let i = 0; i < 3; i++) {
+        statuses.push(await post('172.18.0.2', { 'x-real-ip': TRUSTED_IP }))
+      }
+    })
+
+    it('should let every request through', () => {
+      expect(statuses).toEqual([200, 200, 200])
+    })
+  })
+
+  describe('and it connects directly past the burst limit', () => {
+    beforeEach(async () => {
+      for (let i = 0; i < 3; i++) {
+        statuses.push(await post(TRUSTED_IP))
+      }
+    })
+
+    it('should let every request through, as the limiter keys on the socket address there', () => {
+      expect(statuses).toEqual([200, 200, 200])
+    })
+  })
+
+  describe('and an untrusted client posts past the burst limit', () => {
+    beforeEach(async () => {
+      for (let i = 0; i < 3; i++) {
+        statuses.push(await post('172.18.0.2', { 'x-real-ip': '203.0.113.51' }))
+      }
+    })
+
+    it('should rate limit the request past the limit', () => {
+      expect(statuses).toEqual([200, 200, 429])
     })
   })
 })

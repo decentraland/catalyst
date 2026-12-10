@@ -85,6 +85,7 @@ export function createDeploymentService(
     | 'contentFilesRepository'
     | 'pendingDeploymentsRepository'
     | 'entities'
+    | 'deploymentExemptions'
   >
 ): TestableDeploymentService {
   const logger = components.logs.getLogger('deployer')
@@ -147,6 +148,11 @@ export function createDeploymentService(
     if (inFlight.size === 0) {
       pointersBeingDeployed.delete(entityType)
     }
+  }
+
+  // A missing or malformed chain has no owner, so it is never exempt.
+  function isExemptSigner(authChain: AuthChain | undefined): boolean {
+    return !!authChain && components.deploymentExemptions.isExemptDeployer(Authenticator.ownerAddress(authChain))
   }
 
   function calculateIfLegacy(entity: Entity, authChain: AuthChain, context: DeploymentContext): DeploymentContext {
@@ -342,11 +348,13 @@ export function createDeploymentService(
         isEntityDeployedAlready: () => isEntityDeployedAlready,
         isNotFailedDeployment: async (entity) =>
           (await components.failedDeployments.findFailedDeployment(entity.id)) === undefined,
+        // The protocol validator below verifies the signature in this same pipeline.
         isEntityRateLimited: (entity) =>
-          rateLimiter.isRateLimited(entity.type, entity.pointers) ||
-          (entity.type === EntityType.PROFILE &&
-            isContentUnchanged &&
-            rateLimiter.isUnchangedDeploymentRateLimited(entity.type, entity.pointers)),
+          !isExemptSigner(auditInfo.authChain) &&
+          (rateLimiter.isRateLimited(entity.type, entity.pointers) ||
+            (entity.type === EntityType.PROFILE &&
+              isContentUnchanged &&
+              rateLimiter.isUnchangedDeploymentRateLimited(entity.type, entity.pointers))),
         isRequestTtlBackwards: (entity) => isRequestTtlBackwards(entity, requestTtlAnchor ?? Date.now())
       }
     )
@@ -566,8 +574,8 @@ export function createDeploymentService(
           )
 
           // Only record in rate limiter for LOCAL deployments to prevent
-          // synced/fix-attempt entities from polluting the cache
-          if (context === DeploymentContext.LOCAL) {
+          // synced/fix-attempt entities from polluting the cache; exempt signers don't consume capacity
+          if (context === DeploymentContext.LOCAL && !isExemptSigner(auditInfo.authChain)) {
             rateLimiter.newDeployment(entity.type, entity.pointers, storeResult.auditInfoComplete.localTimestamp)
 
             if (entity.type === EntityType.PROFILE && isContentUnchanged) {
