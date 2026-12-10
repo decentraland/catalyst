@@ -442,6 +442,7 @@ export enum EnvironmentConfig {
   POST_ENTITIES_RATE_LIMIT_MAX,
   POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS,
   POST_ENTITIES_DAILY_QUOTA_MAX,
+  POST_ENTITIES_DAILY_QUOTA_EXEMPT_IPS,
   TRUSTED_CLIENT_IP_HEADER,
 
   // Per-client rate limit on GET/HEAD /contents/:hashId, and the sync-peer exemption for it.
@@ -871,6 +872,16 @@ export class EnvironmentBuilder {
 
     // No default: only the deployment knows which header its proxy overwrites (catalyst-owner: x-real-ip).
     // Unset, the limits key on the socket address.
+    // Comma-separated IPs exempt from the per-IP daily POST /entities quota only (the per-minute burst
+    // limit and the upload limits still apply). For trusted shared deployers, such as a deployment
+    // gateway, whose every user would otherwise share one budget. Matched against the same client
+    // address as the quota (see TRUSTED_CLIENT_IP_HEADER). Empty by default: no exemptions.
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_EXEMPT_IPS,
+      () => process.env.POST_ENTITIES_DAILY_QUOTA_EXEMPT_IPS ?? ''
+    )
+
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER, () =>
       parseHeaderNameEnv('TRUSTED_CLIENT_IP_HEADER')
     )
