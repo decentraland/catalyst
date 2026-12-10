@@ -24,10 +24,19 @@ const COUNTED: RateLimitResult = {
   bucket: '/entities daily-quota'
 }
 
-function buildQuota(consume: jest.Mock, rateLimitStore: ICacheStorageComponent): IDeploymentQuotaComponent {
+function buildQuota(
+  consume: jest.Mock,
+  rateLimitStore: ICacheStorageComponent,
+  exemptIps?: string
+): IDeploymentQuotaComponent {
   return createDeploymentQuota({
     env: {
-      getConfig: (key: EnvironmentConfig) => (key === EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_MAX ? 2 : undefined)
+      getConfig: (key: EnvironmentConfig) =>
+        key === EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_MAX
+          ? 2
+          : key === EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_EXEMPT_IPS
+          ? exemptIps
+          : undefined
     },
     logs: { getLogger: () => ({ warn: jest.fn() }) },
     rateLimiter: { consume },
@@ -169,5 +178,29 @@ describe('when using the daily deployment quota', () => {
     it('should reject it with the time left until the window resets', () => {
       expect(error).toEqual(new DeploymentQuotaExceededError(120))
     })
+  })
+})
+
+describe('when a source is listed in the daily quota exemptions', () => {
+  let consume: jest.Mock
+  let quota: IDeploymentQuotaComponent
+
+  beforeEach(() => {
+    consume = jest.fn().mockResolvedValue(COUNTED)
+    quota = buildQuota(consume, createInMemoryCacheComponent({ max: 100 }), ' 203.0.113.9 , not-an-ip')
+  })
+
+  it('should not count deployments from the exempt source', async () => {
+    await quota.consume('203.0.113.9')
+    expect(consume).not.toHaveBeenCalled()
+  })
+
+  it('should not turn away the exempt source', async () => {
+    await expect(quota.assertAvailable('203.0.113.9')).resolves.toBeUndefined()
+  })
+
+  it('should keep counting other sources', async () => {
+    await quota.consume('203.0.113.1')
+    expect(consume).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,3 +1,4 @@
+import { canonicalizeIpAddress } from '@dcl/rate-limiter-component'
 import { EnvironmentConfig } from '../../Environment'
 import { AppComponents } from '../../types'
 import { DeploymentQuotaExceededError } from './errors'
@@ -24,6 +25,21 @@ export function createDeploymentQuota(
     windowSeconds: WINDOW_SECONDS
   }
 
+  // Sources (canonical IPs) that never spend or hit the quota. Invalid entries are dropped with a warning.
+  const exemptSources = new Set<string>()
+  const rawExempt = env.getConfig<string | undefined>(EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_EXEMPT_IPS) ?? ''
+  for (const entry of rawExempt
+    .split(',')
+    .map((e) => e.trim())
+    .filter(Boolean)) {
+    const ip = canonicalizeIpAddress(entry)
+    if (ip === null) {
+      logger.warn(`Ignoring invalid entry in POST_ENTITIES_DAILY_QUOTA_EXEMPT_IPS: "${entry}" is not an IP address`)
+    } else {
+      exemptSources.add(ip)
+    }
+  }
+
   function secondsUntil(resetAt: number): number {
     return Math.max(1, Math.ceil((resetAt - Date.now()) / 1000))
   }
@@ -35,6 +51,7 @@ export function createDeploymentQuota(
   }
 
   async function assertAvailable(source: string): Promise<void> {
+    if (exemptSources.has(source)) return
     let resetAt: number | null
     try {
       resetAt = await rateLimitStore.get<number>(EXHAUSTED_KEY_PREFIX + source)
@@ -49,6 +66,7 @@ export function createDeploymentQuota(
   }
 
   async function consume(source: string): Promise<void> {
+    if (exemptSources.has(source)) return
     const result = await rateLimiter.consume(source, policy)
     // A degraded count is not a real one: never mark a source exhausted on it.
     if (!result.storeUnavailable && result.remaining === 0) {
