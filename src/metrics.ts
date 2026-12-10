@@ -17,6 +17,12 @@ export const metricsDeclaration = validateMetricsDeclaration({
   // The rate limiter reports every decision here instead of logging it: a throttled client retries,
   // so a line per rejection is write amplification driven by the abuse being blocked.
   ...rateLimiterMetricDeclarations,
+  dcl_deployment_limit_exemptions_total: {
+    help: 'POST /entities requests that skipped the daily deployment quota, by exemption',
+    type: 'counter',
+    // exemption=(source|deployer): a TRUSTED_DEPLOYER_IPS source or a verified EXEMPT_DEPLOYER_ADDRESSES signer
+    labelNames: ['exemption']
+  },
   total_deployments_count: {
     help: 'Total number of deployments made to the content server',
     type: 'counter',

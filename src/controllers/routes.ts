@@ -5,6 +5,7 @@ import { multipartParserWrapper } from './multipart'
 import { createContentGetRateLimitMiddleware } from './content-get-rate-limit'
 import { createDeploymentQuotaAdmission, withDeploymentQuota } from './deployment-quota'
 import { createSourceUploadAdmission } from './source-upload-admission'
+import { withClientIpExemption } from './client-ip-exemption'
 import { createDeploymentMemoryAdmission } from './deployment-memory-admission'
 import { stampRequestArrival, withRequestArrival } from './request-arrival'
 import { GlobalContext } from '../types'
@@ -43,12 +44,16 @@ export async function setupRouter({ components }: GlobalContext): Promise<Router
   if (env.getConfig(EnvironmentConfig.READ_ONLY)) {
     logger.info(`Content Server running on read-only mode. POST /entities endpoint will not be exposed`)
   } else {
-    // Separate `name`s so they count in independent buckets.
-    const burstLimit = components.rateLimiter.withRateLimitMiddleware({
-      name: '/entities burst',
-      max: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_MAX),
-      windowSeconds: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS)
-    })
+    // Separate `name`s so they count in independent buckets. Trusted deployer IPs skip every per-source limit.
+    const burstLimit = withClientIpExemption(
+      components.rateLimiter.withRateLimitMiddleware({
+        name: '/entities burst',
+        max: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_MAX),
+        windowSeconds: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS)
+      }),
+      components.deploymentExemptions.isTrustedSource,
+      env.getConfig<string | undefined>(EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER)
+    )
     // The daily quota counts regular deployments after parsing; a source that has spent it is turned
     // away before its body is read unless the request declares itself partial with `?partial=true`.
     // A partial upload counts once, when its first batch creates it, as do batches rejected before joining

@@ -451,6 +451,8 @@ export enum EnvironmentConfig {
   CONTENT_GET_DAILY_QUOTA_MAX,
   CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH,
   TRUSTED_SYNC_PEER_IPS,
+  TRUSTED_DEPLOYER_IPS,
+  EXEMPT_DEPLOYER_ADDRESSES,
 
   SUBGRAPH_COMPONENT_RETRIES,
   SUBGRAPH_COMPONENT_QUERY_TIMEOUT,
@@ -916,6 +918,24 @@ export class EnvironmentBuilder {
       env,
       EnvironmentConfig.TRUSTED_SYNC_PEER_IPS,
       () => process.env.TRUSTED_SYNC_PEER_IPS ?? ''
+    )
+
+    // Comma-separated client IPs exempt from the per-IP POST /entities limits: the burst limit, the daily
+    // deployment quota and the per-source upload limits. For a trusted service that deploys on behalf of
+    // many users from one egress IP. Resolved like every other limit (see TRUSTED_CLIENT_IP_HEADER).
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.TRUSTED_DEPLOYER_IPS,
+      () => process.env.TRUSTED_DEPLOYER_IPS ?? ''
+    )
+
+    // Comma-separated signer wallets (the auth chain's owner address) exempt from the deployment limits
+    // keyed on the deployer: the daily deployment quota, the per-pointer deployment rate limit and the
+    // per-account partial upload quotas. Only granted once the deployment's signature is verified.
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.EXEMPT_DEPLOYER_ADDRESSES,
+      () => process.env.EXEMPT_DEPLOYER_ADDRESSES ?? ''
     )
 
     this.registerConfigIfNotAlreadySet(

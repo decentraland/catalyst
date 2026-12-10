@@ -75,7 +75,11 @@ describe('when staging a partial batch', () => {
       },
       contentFilesRepository: {},
       contentLocks: {},
-      deploymentMemoryBudget
+      deploymentMemoryBudget,
+      deploymentExemptions: {
+        isTrustedSource: jest.fn().mockReturnValue(false),
+        isExemptDeployer: jest.fn().mockReturnValue(false)
+      }
     } as any)
   })
 

@@ -23,6 +23,7 @@ function buildContext(
 describe('when admitting a POST /entities body by its source', () => {
   let lease: { release: jest.Mock }
   let acquire: jest.Mock
+  let isTrustedSource: jest.Mock
   let next: jest.Mock
   let admission: ReturnType<typeof createSourceUploadAdmission>
   let response: IHttpServerComponent.IResponse | unknown
@@ -30,6 +31,7 @@ describe('when admitting a POST /entities body by its source', () => {
   beforeEach(() => {
     lease = { release: jest.fn() }
     acquire = jest.fn().mockReturnValue(lease)
+    isTrustedSource = jest.fn().mockReturnValue(false)
     next = jest.fn().mockResolvedValue({ status: 200 })
     const values: Partial<Record<EnvironmentConfig, unknown>> = {
       [EnvironmentConfig.MAX_UPLOAD_TOTAL_SIZE]: MAX_REQUEST_BYTES,
@@ -37,7 +39,8 @@ describe('when admitting a POST /entities body by its source', () => {
     }
     admission = createSourceUploadAdmission({
       env: { getConfig: (key: EnvironmentConfig) => values[key] },
-      sourceUploadLimits: { acquire }
+      sourceUploadLimits: { acquire },
+      deploymentExemptions: { isTrustedSource, isExemptDeployer: jest.fn() }
     } as any)
   })
 
@@ -102,6 +105,20 @@ describe('when admitting a POST /entities body by its source', () => {
     })
   })
 
+  describe('and the source is a trusted deployer', () => {
+    beforeEach(async () => {
+      isTrustedSource.mockImplementation((source: string) => source === '203.0.113.1')
+      acquire.mockImplementation(() => {
+        throw new SourceUploadLimitExceededError('source_concurrency')
+      })
+      response = await admission(buildContext({ [CLIENT_IP_HEADER]: '203.0.113.1', 'content-length': '300' }), next)
+    })
+
+    it('should admit it without taking a share of the source', () => {
+      expect({ response, charged: acquire.mock.calls.length }).toEqual({ response: { status: 200 }, charged: 0 })
+    })
+  })
+
   describe('and the source already has its share in flight', () => {
     beforeEach(async () => {
       acquire.mockImplementationOnce(() => {
@@ -139,7 +156,11 @@ describe('when admitting POST /entities bodies behind nginx with X-Real-IP as th
       .withConfig(EnvironmentConfig.MAX_UPLOAD_TOTAL_SIZE, MAX_REQUEST_BYTES)
       .build()
     const sourceUploadLimits = createSourceUploadLimits({ env, metrics: { increment: jest.fn() } as any })
-    admission = createSourceUploadAdmission({ env, sourceUploadLimits })
+    admission = createSourceUploadAdmission({
+      env,
+      sourceUploadLimits,
+      deploymentExemptions: { isTrustedSource: () => false, isExemptDeployer: () => false }
+    })
     const held = new Promise((resolve) => (holdUpload = () => resolve({ status: 200 })))
     heldUpload = admission(buildContext({ 'x-real-ip': '203.0.113.1' }, NGINX_ADDRESS), () => held as any)
   })

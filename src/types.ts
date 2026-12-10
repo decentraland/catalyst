@@ -15,6 +15,7 @@ import {
 import { ICacheStorageComponent, IHttpServerComponent } from '@dcl/core-commons'
 import { IRateLimiterComponent } from '@dcl/rate-limiter-component'
 import { IDeploymentQuotaComponent } from './logic/deployment-quota'
+import { IDeploymentExemptionsComponent } from './logic/deployment-exemptions'
 import { Field } from '@well-known-components/multipart-wrapper'
 import type { FileInfo } from 'busboy'
 import { HTTPProvider } from 'eth-connect'
@@ -141,6 +142,8 @@ export type AppComponents = {
   /** The rate limiter's counter store; state that must agree with its counters lives here too. */
   rateLimitStore: ICacheStorageComponent
   deploymentQuota: IDeploymentQuotaComponent
+  /** Trusted client IPs and signer wallets exempt from the POST /entities deployment limits. */
+  deploymentExemptions: IDeploymentExemptionsComponent
   /** Bounds POST /entities bodies spooled to temporary files. */
   uploadBudget: IUploadBudget
   /** Bounds regular deployment files read into memory. */

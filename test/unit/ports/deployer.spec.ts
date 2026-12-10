@@ -43,6 +43,8 @@ import { EntityVersion } from '../../../src/types'
 import { buildEntityAndFile } from '../../helpers/entity-tests-helper'
 import { NoOpValidator } from '../../helpers/logic/server-validator/NoOpValidator'
 import { createDeploymentsComponentMock } from '../../mocks/deployments-component-mock'
+import { IDeploymentExemptionsComponent } from '../../../src/logic/deployment-exemptions'
+import { IDeployRateLimiterComponent } from '../../../src/logic/deployment-service'
 
 export const DECENTRALAND_ADDRESS: EthAddress = '0x1337e0507eb4ab47e08a179573ed4533d9e22a7b'
 
@@ -237,7 +239,124 @@ describe('Deployer', function () {
     })
   })
 
-  async function buildDeployer() {
+  describe('when deploying an entity locally', () => {
+    let rateLimiter: jest.Mocked<IDeployRateLimiterComponent>
+    let isExemptDeployer: jest.Mock
+    let deploymentResult: DeploymentResult
+
+    async function deploy(): Promise<void> {
+      const service = await buildDeployer({ isTrustedSource: jest.fn().mockReturnValue(false), isExemptDeployer })
+      service.setRateLimiter(rateLimiter)
+      deploymentResult = await service.deployEntity(
+        [entityFile, randomFile],
+        entity.id,
+        auditInfo,
+        DeploymentContext.LOCAL
+      )
+    }
+
+    beforeEach(() => {
+      rateLimiter = {
+        newDeployment: jest.fn(),
+        isRateLimited: jest.fn().mockReturnValue(false),
+        newUnchangedDeployment: jest.fn(),
+        isUnchangedDeploymentRateLimited: jest.fn().mockReturnValue(false),
+        getRateLimitRetryAfterSeconds: jest.fn().mockReturnValue(1)
+      }
+      isExemptDeployer = jest.fn().mockReturnValue(false)
+    })
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    describe('and its signer is an exempt deployer', () => {
+      beforeEach(() => {
+        isExemptDeployer.mockImplementation((address: string) => address === 'ethAddress')
+      })
+
+      describe('and its pointers are rate limited', () => {
+        beforeEach(async () => {
+          rateLimiter.isRateLimited.mockReturnValue(true)
+          await deploy()
+        })
+
+        it('should deploy it', () => {
+          expect(isInvalidDeployment(deploymentResult)).toBe(false)
+        })
+      })
+
+      describe('and it redeploys an unchanged profile within the unchanged-content TTL', () => {
+        beforeEach(async () => {
+          const [profile, profileFile] = await buildEntityAndFile(
+            EntityType.PROFILE,
+            ['0x' + '2'.repeat(40)],
+            Date.now(),
+            new Map(),
+            { avatars: [] }
+          )
+          rateLimiter.isUnchangedDeploymentRateLimited.mockReturnValue(true)
+          const service = await buildDeployer({ isTrustedSource: jest.fn().mockReturnValue(false), isExemptDeployer })
+          service.setRateLimiter(rateLimiter)
+          jest.spyOn(service.components.activeEntities, 'withPointers').mockResolvedValueOnce([profile])
+          deploymentResult = await service.deployEntity([profileFile], profile.id, auditInfo, DeploymentContext.LOCAL)
+        })
+
+        it('should deploy it without recording it as an unchanged deployment', () => {
+          expect({
+            deployed: !isInvalidDeployment(deploymentResult),
+            recorded: rateLimiter.newUnchangedDeployment.mock.calls.length
+          }).toEqual({ deployed: true, recorded: 0 })
+        })
+      })
+
+      describe('and its pointers are not rate limited', () => {
+        beforeEach(async () => {
+          await deploy()
+        })
+
+        it('should not record it in the rate limiter', () => {
+          expect({
+            deployed: !isInvalidDeployment(deploymentResult),
+            recorded: rateLimiter.newDeployment.mock.calls.length
+          }).toEqual({ deployed: true, recorded: 0 })
+        })
+      })
+    })
+
+    describe('and its signer is not an exempt deployer', () => {
+      describe('and its pointers are rate limited', () => {
+        beforeEach(async () => {
+          rateLimiter.isRateLimited.mockReturnValue(true)
+          await deploy()
+        })
+
+        it('should reject it as rate limited', () => {
+          expect(deploymentResult).toEqual({
+            kind: 'rate-limited',
+            errors: [`Entity rate limited (entityId=${entity.id} pointers=${entity.pointers.join(',')}).`]
+          })
+        })
+      })
+
+      describe('and its pointers are not rate limited', () => {
+        beforeEach(async () => {
+          await deploy()
+        })
+
+        it('should record it in the rate limiter', () => {
+          expect(rateLimiter.newDeployment).toHaveBeenCalledWith(EntityType.SCENE, entity.pointers, expect.any(Number))
+        })
+      })
+    })
+  })
+
+  async function buildDeployer(
+    deploymentExemptions: IDeploymentExemptionsComponent = {
+      isTrustedSource: jest.fn().mockReturnValue(false),
+      isExemptDeployer: jest.fn().mockReturnValue(false)
+    }
+  ) {
     const database = createTestDatabaseComponent()
     database.queryWithValues = () => Promise.resolve({ rows: [], rowCount: 0 } as any)
     database.transaction = () => Promise.resolve()
@@ -293,7 +412,8 @@ describe('Deployer', function () {
       contentFilesRepository,
       deploymentsRepository,
       pendingDeploymentsRepository: createPendingDeploymentsRepository(),
-      entities: createEntities({ env })
+      entities: createEntities({ env }),
+      deploymentExemptions
     }
     const deployer = createDeploymentService(deployerComponents)
     // Disable rate limiting in unit tests — the deployer's own rate-limiter would

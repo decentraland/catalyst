@@ -82,6 +82,10 @@ function build(
       storage: { delete: mocks.storageDelete },
       contentFilesRepository: { findReferencedHashes: jest.fn().mockResolvedValue(new Set()) },
       contentLocks: { withWrite: mocks.withWrite },
+      deploymentExemptions: {
+        isTrustedSource: jest.fn().mockReturnValue(false),
+        isExemptDeployer: jest.fn().mockReturnValue(false)
+      },
       pendingDeploymentsRepository: {
         listExpired: mocks.listExpired,
         getStagedKeys: mocks.getStagedKeys,
