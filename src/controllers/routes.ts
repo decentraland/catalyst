@@ -2,6 +2,12 @@ import { Router, createBodySizeLimitMiddleware } from '@dcl/http-server'
 import { createSchemaValidatorComponent } from '@dcl/schema-validator-component'
 import { EnvironmentConfig } from '../Environment'
 import { multipartParserWrapper } from './multipart'
+import { createContentGetRateLimitMiddleware } from './content-get-rate-limit'
+import { createDeploymentQuotaAdmission, withDeploymentQuota } from './deployment-quota'
+import { createSourceUploadAdmission } from './source-upload-admission'
+import { withClientIpExemption } from './client-ip-exemption'
+import { createDeploymentMemoryAdmission } from './deployment-memory-admission'
+import { stampRequestArrival, withRequestArrival } from './request-arrival'
 import { GlobalContext } from '../types'
 import { activeEntitiesBodySchema, getActiveEntitiesHandler } from './handlers/active-entities-handler'
 import { createEntity } from './handlers/create-entity-handler'
@@ -38,28 +44,47 @@ export async function setupRouter({ components }: GlobalContext): Promise<Router
   if (env.getConfig(EnvironmentConfig.READ_ONLY)) {
     logger.info(`Content Server running on read-only mode. POST /entities endpoint will not be exposed`)
   } else {
-    router.post(
-      '/entities',
-      // Both limiters must stay ahead of the multipart parser, which buffers the whole upload
-      // into memory. They use separate `name`s so they count in independent buckets.
+    // Separate `name`s so they count in independent buckets. Trusted deployer IPs skip every per-source limit.
+    const burstLimit = withClientIpExemption(
       components.rateLimiter.withRateLimitMiddleware({
         name: '/entities burst',
         max: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_MAX),
         windowSeconds: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS)
       }),
-      components.rateLimiter.withRateLimitMiddleware({
-        name: '/entities daily-quota',
-        max: env.getConfig<number>(EnvironmentConfig.POST_ENTITIES_DAILY_QUOTA_MAX),
-        windowSeconds: 86400
-      }),
+      components.deploymentExemptions.isTrustedSource,
+      env.getConfig<string | undefined>(EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER)
+    )
+    // The daily quota counts regular deployments after parsing; a source that has spent it is turned
+    // away before its body is read unless the request declares itself partial with `?partial=true`.
+    // A partial upload counts once, when its first batch creates it, as do batches rejected before joining
+    // their upload; a spent source may only resume its own uploads. Every body,
+    // counted or not, holds a share of its source's in-flight uploads until the request ends.
+    // A regular deployment whose declared size can't fit the memory its files are read into is shed unread.
+    router.post(
+      '/entities',
+      stampRequestArrival(),
+      burstLimit,
       preventExecutionIfBoostrapping({ syncOrchestrator: components.syncOrchestrator }),
-      multipartParserWrapper(createEntity, {
-        maxFileSize: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FILE_SIZE),
-        maxFiles: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FILE_COUNT),
-        maxFields: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FIELD_COUNT),
-        maxFieldSize: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FIELD_SIZE),
-        maxTotalSize: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_TOTAL_SIZE)
-      })
+      createDeploymentQuotaAdmission(components),
+      createDeploymentMemoryAdmission(components),
+      createSourceUploadAdmission(components),
+      multipartParserWrapper(
+        withDeploymentQuota(components, withRequestArrival(createEntity)),
+        {
+          maxFileSize: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FILE_SIZE),
+          maxFiles: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FILE_COUNT),
+          maxFields: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FIELD_COUNT),
+          maxFieldSize: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_FIELD_SIZE),
+          maxTotalSize: env.getConfig<number>(EnvironmentConfig.MAX_UPLOAD_TOTAL_SIZE),
+          uploadTimeoutMs: env.getConfig<number>(EnvironmentConfig.MULTIPART_UPLOAD_TIMEOUT_MS)
+        },
+        {
+          spool: components.uploadSpool,
+          uploadBudget: components.uploadBudget,
+          metrics: components.metrics,
+          logs: components.logs
+        }
+      )
     )
   }
 
@@ -73,8 +98,25 @@ export async function setupRouter({ components }: GlobalContext): Promise<Router
     schemaValidator.withSchemaValidatorMiddleware(activeEntitiesBodySchema),
     getActiveEntitiesHandler
   )
-  router.head('/contents/:hashId', getContentHandler)
-  router.get('/contents/:hashId', getContentHandler)
+  // Per-client budget on individual content-file downloads: a per-minute burst limit plus hourly and
+  // daily quotas — see DEFAULT_CONTENT_GET_RATE_LIMIT_MAX and DEFAULT_CONTENT_GET_HOURLY_QUOTA_MAX for
+  // why each exists. Reads the same TRUSTED_CLIENT_IP_HEADER as the POST /entities limiter above, so
+  // both agree on which client a request came from. Known DAO sync peers (TRUSTED_SYNC_PEER_IPS, by
+  // real egress IP) bypass all three so a full resync/bootstrap is never throttled.
+  const contentGetRateLimitMiddleware = createContentGetRateLimitMiddleware(
+    components.rateLimiter,
+    components.trustedSyncPeerIps,
+    env.getConfig<string | undefined>(EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER),
+    {
+      burstMax: env.getConfig<number>(EnvironmentConfig.CONTENT_GET_RATE_LIMIT_MAX),
+      burstWindowSeconds: env.getConfig<number>(EnvironmentConfig.CONTENT_GET_RATE_LIMIT_WINDOW_SECONDS),
+      hourlyMax: env.getConfig<number>(EnvironmentConfig.CONTENT_GET_HOURLY_QUOTA_MAX),
+      dailyMax: env.getConfig<number>(EnvironmentConfig.CONTENT_GET_DAILY_QUOTA_MAX),
+      ipv6PrefixLength: env.getConfig<number>(EnvironmentConfig.CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH)
+    }
+  )
+  router.head('/contents/:hashId', contentGetRateLimitMiddleware, getContentHandler)
+  router.get('/contents/:hashId', contentGetRateLimitMiddleware, getContentHandler)
   router.get('/available-content', getAvailableContentHandler)
   router.get('/audit/:type/:entityId', getEntityAuditInformationHandler)
   router.get('/deployments', getDeploymentsHandler)

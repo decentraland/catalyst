@@ -313,4 +313,53 @@ describe('Rate limiting E2E', () => {
       expect(localTimestamp).toBeGreaterThan(0)
     })
   })
+  describe('when the signer is an exempt deployer', () => {
+    let isExemptDeployerSpy: jest.SpyInstance
+
+    beforeEach(() => {
+      isExemptDeployerSpy = jest.spyOn(server.components.deploymentExemptions, 'isExemptDeployer')
+    })
+
+    afterEach(() => {
+      isExemptDeployerSpy.mockRestore()
+    })
+
+    describe('and it deploys to a pointer a non-exempt signer deployed to within the normal TTL', () => {
+      let secondTimestamp: number
+
+      beforeEach(async () => {
+        isExemptDeployerSpy.mockReturnValue(false)
+        const { deployData: d1 } = await buildDeployData(['X810,Y810'], { metadata: { v: 1 } })
+        const firstTimestamp: number = await server.deployEntity(d1)
+        const { deployData: d2 } = await buildDeployDataAfterEntity({ timestamp: firstTimestamp }, ['X810,Y810'], {
+          metadata: { v: 2 }
+        })
+        isExemptDeployerSpy.mockReturnValue(true)
+        secondTimestamp = await server.deployEntity(d2)
+      })
+
+      it('should allow the deployment', () => {
+        expect(secondTimestamp).toBeGreaterThan(0)
+      })
+    })
+
+    describe('and a non-exempt signer then deploys to the same pointer within the normal TTL', () => {
+      let secondTimestamp: number
+
+      beforeEach(async () => {
+        isExemptDeployerSpy.mockReturnValue(true)
+        const { deployData: d1 } = await buildDeployData(['X820,Y820'], { metadata: { v: 1 } })
+        const firstTimestamp: number = await server.deployEntity(d1)
+        const { deployData: d2 } = await buildDeployDataAfterEntity({ timestamp: firstTimestamp }, ['X820,Y820'], {
+          metadata: { v: 2 }
+        })
+        isExemptDeployerSpy.mockReturnValue(false)
+        secondTimestamp = await server.deployEntity(d2)
+      })
+
+      it('should allow the deployment, as the exempt one was not recorded', () => {
+        expect(secondTimestamp).toBeGreaterThan(0)
+      })
+    })
+  })
 })

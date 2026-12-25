@@ -17,6 +17,7 @@ import {
   EnvironmentConfig
 } from '../../../src/Environment'
 import { metricsDeclaration } from '../../../src/metrics'
+import { withClientIpExemption } from '../../../src/controllers/client-ip-exemption'
 import { GlobalContext } from '../../../src/types'
 
 /** What the limiter reads off the context, which is far less than a routed request carries. */
@@ -116,9 +117,7 @@ describe('when reading the POST /entities rate limit configuration', () => {
     })
 
     it('should fail at startup rather than install a limit that rejects every deployment', async () => {
-      await expect(new EnvironmentBuilder().build()).rejects.toThrow(
-        'Invalid POST_ENTITIES_RATE_LIMIT_MAX'
-      )
+      await expect(new EnvironmentBuilder().build()).rejects.toThrow('Invalid POST_ENTITIES_RATE_LIMIT_MAX')
     })
   })
 
@@ -128,9 +127,7 @@ describe('when reading the POST /entities rate limit configuration', () => {
     })
 
     it('should fail at startup rather than install a zero-length window', async () => {
-      await expect(new EnvironmentBuilder().build()).rejects.toThrow(
-        'Invalid POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS'
-      )
+      await expect(new EnvironmentBuilder().build()).rejects.toThrow('Invalid POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS')
     })
   })
 
@@ -140,9 +137,7 @@ describe('when reading the POST /entities rate limit configuration', () => {
     })
 
     it('should fail at startup rather than silently truncate the value', async () => {
-      await expect(new EnvironmentBuilder().build()).rejects.toThrow(
-        'Invalid POST_ENTITIES_RATE_LIMIT_MAX'
-      )
+      await expect(new EnvironmentBuilder().build()).rejects.toThrow('Invalid POST_ENTITIES_RATE_LIMIT_MAX')
     })
   })
 
@@ -154,7 +149,7 @@ describe('when reading the POST /entities rate limit configuration', () => {
       env = await new EnvironmentBuilder().build()
     })
 
-    it('should leave it undefined so the limiter keys on the socket address', () => {
+    it('should have no default, so the limiter keys on the socket address', () => {
       expect(env.getConfig(EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER)).toBeUndefined()
     })
   })
@@ -180,7 +175,7 @@ describe('when reading the POST /entities rate limit configuration', () => {
       env = await new EnvironmentBuilder().build()
     })
 
-    it('should treat it as unset rather than pass a blank name the limiter would reject', () => {
+    it('should opt out so the limiter keys on the socket address, rather than pass a blank name', () => {
       expect(env.getConfig(EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER)).toBeUndefined()
     })
   })
@@ -283,10 +278,7 @@ describe('when a client posts entities through the rate limit middleware', () =>
       // One more request than POST /entities allows. Nothing is rejected, because this mount falls
       // back to the component's neutral default instead of inheriting the deployment endpoint's.
       for (let i = 0; i < max + 1; i++) {
-        const response = (await otherMiddleware(
-          buildContext('/other', '203.0.113.7'),
-          next
-        )) as RateLimitedResponse
+        const response = (await otherMiddleware(buildContext('/other', '203.0.113.7'), next)) as RateLimitedResponse
         statuses.push(response.status)
       }
     })
@@ -335,10 +327,7 @@ describe('when the catalyst sits behind a proxy that sets a trusted client IP he
 
   // Every request arrives from the proxy, so the socket address is useless for keying.
   const postFromProxy = async (clientIp: string): Promise<RateLimitedResponse> =>
-    (await middleware(
-      buildContext('/entities', '172.18.0.2', { 'x-real-ip': clientIp }),
-      next
-    )) as RateLimitedResponse
+    (await middleware(buildContext('/entities', '172.18.0.2', { 'x-real-ip': clientIp }), next)) as RateLimitedResponse
 
   beforeEach(() => {
     next = jest.fn().mockResolvedValue({ status: 200 })
@@ -376,6 +365,78 @@ describe('when the catalyst sits behind a proxy that sets a trusted client IP he
 
     it('should limit each client separately instead of collapsing them onto the proxy address', () => {
       expect(statuses).toEqual([200, 200, 429, 200])
+    })
+  })
+})
+
+describe('when a trusted deployer IP posts entities through the exempted rate limit middleware', () => {
+  const TRUSTED_IP = '203.0.113.50'
+  let middleware: IHttpServerComponent.IRequestHandler<RateLimitedRequestContext>
+  let next: jest.Mock
+  let statuses: number[]
+
+  const post = async (remoteAddress: string, headers: Record<string, string> = {}): Promise<number> =>
+    ((await middleware(buildContext('/entities', remoteAddress, headers), next)) as RateLimitedResponse).status
+
+  beforeEach(() => {
+    next = jest.fn().mockResolvedValue({ status: 200 })
+    const rateLimiter = createRateLimiterComponent<GlobalContext>(
+      {
+        cache: createInMemoryCacheComponent({ max: 100 }),
+        logs: createSilentLogs(),
+        metrics: createTestMetricsComponent(metricsDeclaration)
+      },
+      {
+        keyPrefix: 'catalyst-content:rl',
+        trustedClientIpHeader: 'x-real-ip',
+        buildLimitExceededResponse: () => ({ status: 429, body: { error: 'Too many requests' } })
+      }
+    )
+    middleware = withClientIpExemption(
+      rateLimiter.withRateLimitMiddleware({ name: '/entities burst', max: 2, windowSeconds: 60 }),
+      (ip) => ip === TRUSTED_IP,
+      'x-real-ip'
+    )
+    statuses = []
+  })
+
+  afterEach(() => {
+    jest.resetAllMocks()
+  })
+
+  describe('and it arrives through the proxy past the burst limit', () => {
+    beforeEach(async () => {
+      for (let i = 0; i < 3; i++) {
+        statuses.push(await post('172.18.0.2', { 'x-real-ip': TRUSTED_IP }))
+      }
+    })
+
+    it('should let every request through', () => {
+      expect(statuses).toEqual([200, 200, 200])
+    })
+  })
+
+  describe('and it connects directly past the burst limit', () => {
+    beforeEach(async () => {
+      for (let i = 0; i < 3; i++) {
+        statuses.push(await post(TRUSTED_IP))
+      }
+    })
+
+    it('should let every request through, as the limiter keys on the socket address there', () => {
+      expect(statuses).toEqual([200, 200, 200])
+    })
+  })
+
+  describe('and an untrusted client posts past the burst limit', () => {
+    beforeEach(async () => {
+      for (let i = 0; i < 3; i++) {
+        statuses.push(await post('172.18.0.2', { 'x-real-ip': '203.0.113.51' }))
+      }
+    })
+
+    it('should rate limit the request past the limit', () => {
+      expect(statuses).toEqual([200, 200, 429])
     })
   })
 })
