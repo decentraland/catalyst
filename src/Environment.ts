@@ -13,6 +13,14 @@ const DECENTRALAND_ADDRESS: EthAddress = '0x1337e0507eb4ab47e08a179573ed4533d9e2
 
 const DEFAULT_FOLDER_MIGRATION_MAX_CONCURRENCY = 1000
 export const DEFAULT_ENTITIES_CACHE_SIZE = 150000
+// Byte budget for the active-entities cache. That cache stores whole parsed `Entity` objects
+// (metadata included), and bounding it only by entry count (`ENTITIES_CACHE_SIZE`) let a handful of
+// entities with oversized metadata retain gigabytes of heap — the per-pointer size check does not
+// count the entity file itself, so metadata size is effectively unbounded at the cache layer. Bound
+// the total retained bytes instead; the entry cap stays as a secondary guard. Default 1 GiB leaves
+// ample headroom under the 8 GiB heap (see `--max-old-space-size` in the Dockerfile) for everything
+// else, and is env-tunable per catalyst.
+export const DEFAULT_ENTITIES_CACHE_MAX_SIZE_BYTES = 1024 * 1024 * 1024 // 1 GiB
 // Default for PG_POOL_SIZE: max connections for the main pg pool. Sized above the deployment job
 // concurrency (batch deployer = 10) so concurrent deploy transactions — each holding a connection
 // for its whole tx — can't starve the read endpoints of connections. pg's own default is 10.
@@ -306,6 +314,7 @@ export enum EnvironmentConfig {
   SYNC_STREAM_TIMEOUT,
   CONTENT_SERVER_ADDRESS,
   ENTITIES_CACHE_SIZE,
+  ENTITIES_CACHE_MAX_SIZE_BYTES,
   BLOCKS_L1_SUBGRAPH_URL,
   BLOCKS_L2_SUBGRAPH_URL,
   VALIDATE_API,
@@ -615,6 +624,11 @@ export class EnvironmentBuilder {
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.ENTITIES_CACHE_SIZE, () =>
       // Floored at 1: lru-cache rejects a 0/negative `max` at construction.
       Math.max(1, parseNonNegativeIntEnv('ENTITIES_CACHE_SIZE', DEFAULT_ENTITIES_CACHE_SIZE))
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.ENTITIES_CACHE_MAX_SIZE_BYTES, () =>
+      // Floored at 1: lru-cache rejects a 0/negative `maxSize` at construction.
+      Math.max(1, parseNonNegativeIntEnv('ENTITIES_CACHE_MAX_SIZE_BYTES', DEFAULT_ENTITIES_CACHE_MAX_SIZE_BYTES))
     )
 
     /*

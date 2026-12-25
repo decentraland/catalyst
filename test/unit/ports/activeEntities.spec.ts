@@ -236,6 +236,24 @@ describe('activeEntities', () => {
       sut.mockClear()
     })
 
+    it(`does not cache an entity whose serialized size exceeds the cache byte budget (re-queries the DB each time)`, async () => {
+      // Budget of 10 bytes: any real entity serializes to far more, so it must never be retained.
+      // This bounds the heap against entities with oversized metadata (the per-pointer size check
+      // never counts the entity file, so metadata is otherwise unbounded at the cache layer).
+      const components = await buildComponents({ entitiesCacheMaxSizeBytes: 10 })
+      sut.mockImplementation(() => Promise.resolve([{ ...fakeDeployment, entityId: idsToUseByCases.lowercase[0] }]))
+
+      const firstResult = await components.activeEntities.withIds(components.database, idsToUseByCases.lowercase)
+      const secondResult = await components.activeEntities.withIds(components.database, idsToUseByCases.lowercase)
+
+      // Both calls hit the DB: the oversized entity is served on every request but never cached, so
+      // one such entity can neither be rejected by lru-cache nor evict the rest of the cache.
+      expect(sut).toHaveBeenCalledTimes(2)
+      // It is still served correctly each time.
+      expect(firstResult).toEqual(secondResult)
+      expect(firstResult[0].id).toEqual(idsToUseByCases.lowercase[0])
+    })
+
     it(`treat entity id on cache keys as case sensitive, then result changes depending on the cases passed in the id`, async () => {
       const components = await buildComponents()
       sut.mockImplementation(() => Promise.resolve([{ ...fakeDeployment, entityId: idsToUseByCases.lowercase[0] }]))
@@ -466,7 +484,7 @@ describe('activeEntities', () => {
   })
 })
 
-async function buildComponents() {
+async function buildComponents(options?: { entitiesCacheMaxSizeBytes?: number }) {
   const database = createDatabaseMockedComponent({
     queryWithValues: jest.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
     query: jest.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
@@ -492,6 +510,9 @@ async function buildComponents() {
     env
   })
   env.setConfig(EnvironmentConfig.ENTITIES_CACHE_SIZE, DEFAULT_ENTITIES_CACHE_SIZE)
+  if (options?.entitiesCacheMaxSizeBytes !== undefined) {
+    env.setConfig(EnvironmentConfig.ENTITIES_CACHE_MAX_SIZE_BYTES, options.entitiesCacheMaxSizeBytes)
+  }
   const denylist: Denylist = { isDenylisted: () => false, reload: jest.fn() }
   const deployments = createDeploymentsComponentMock()
   const pointersRepository = createPointersRepository()
