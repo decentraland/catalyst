@@ -254,6 +254,77 @@ describe('activeEntities', () => {
       expect(firstResult[0].id).toEqual(idsToUseByCases.lowercase[0])
     })
 
+    it(`replaces a stale NOT_ACTIVE_ENTITY sentinel with the now-active entity and serves it from cache`, async () => {
+      const components = await buildComponents()
+      const entityId = idsToUseByCases.lowercase[0]
+
+      // Query the id before it is deployed: a NOT_ACTIVE_ENTITY sentinel is cached under the id.
+      sut.mockImplementation(() => Promise.resolve([]))
+      expect(await components.activeEntities.withIds(components.database, [entityId])).toEqual([])
+
+      // The entity is deployed: updateInCache must drop the sentinel and cache the real entity.
+      const [entity] = mapDeploymentsToEntities([{ ...fakeDeployment, entityId, pointers: ['apointer'] }])
+      components.activeEntities.updateInCache(entity.pointers, entity)
+
+      // It is now served from cache, without touching the DB again.
+      sut.mockClear()
+      const result = await components.activeEntities.withIds(components.database, [entityId])
+      expect(result.map((e) => e.id)).toEqual([entityId])
+      expect(sut).not.toHaveBeenCalled()
+    })
+
+    it(`clears a stale sentinel for an over-budget entity so it is served from the DB, not hidden`, async () => {
+      const components = await buildComponents({ entitiesCacheMaxSizeBytes: 50 })
+      const entityId = idsToUseByCases.lowercase[0]
+
+      // Sentinel cached from a pre-deploy query.
+      sut.mockImplementation(() => Promise.resolve([]))
+      await components.activeEntities.withIds(components.database, [entityId])
+
+      // Deploy an entity that serializes to more than the 50-byte budget: it is skipped from the cache,
+      // and the stale sentinel must be removed so the now-active entity is not reported as absent.
+      const [entity] = mapDeploymentsToEntities([{ ...fakeDeployment, entityId, pointers: ['apointer'] }])
+      components.activeEntities.updateInCache(entity.pointers, entity)
+
+      // A fresh query resolves it from the DB; without the delete it would return [] with no DB call.
+      sut.mockClear()
+      sut.mockImplementation(() => Promise.resolve([{ ...fakeDeployment, entityId, pointers: ['apointer'] }]))
+      const result = await components.activeEntities.withIds(components.database, [entityId])
+      expect(result.map((e) => e.id)).toEqual([entityId])
+      expect(sut).toHaveBeenCalled()
+    })
+
+    it(`evicts entries by total serialized bytes once the budget is exceeded`, async () => {
+      // Budget holds one ~100 KB entity but not two: inserting the second evicts the first.
+      const components = await buildComponents({ entitiesCacheMaxSizeBytes: 150_000 })
+      const makeEntity = (id: string, pointer: string): Entity => ({
+        version: 'v3',
+        type: EntityType.PROFILE,
+        pointers: [pointer],
+        timestamp: Date.now(),
+        content: [],
+        metadata: { pad: 'a'.repeat(100_000) },
+        id
+      })
+      const first = makeEntity('first-id', 'p1')
+      const second = makeEntity('second-id', 'p2')
+
+      components.activeEntities.updateInCache(first.pointers, first)
+      components.activeEntities.updateInCache(second.pointers, second)
+
+      // The first entity was evicted: querying it now misses the cache and goes to the DB.
+      sut.mockClear()
+      sut.mockImplementation(() => Promise.resolve([]))
+      await components.activeEntities.withIds(components.database, ['first-id'])
+      expect(sut).toHaveBeenCalledTimes(1)
+
+      // The second entity is still cached: querying it is a hit, no DB call.
+      sut.mockClear()
+      const result = await components.activeEntities.withIds(components.database, ['second-id'])
+      expect(sut).not.toHaveBeenCalled()
+      expect(result.map((e) => e.id)).toEqual(['second-id'])
+    })
+
     it(`treat entity id on cache keys as case sensitive, then result changes depending on the cases passed in the id`, async () => {
       const components = await buildComponents()
       sut.mockImplementation(() => Promise.resolve([{ ...fakeDeployment, entityId: idsToUseByCases.lowercase[0] }]))
