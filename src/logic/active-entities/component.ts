@@ -1,7 +1,7 @@
 import { Entity, EntityType } from '@dcl/schemas'
 import { parseUrn } from '@dcl/urn-resolver'
 import LRU from 'lru-cache'
-import { EnvironmentConfig } from '../../Environment'
+import { DEFAULT_ENTITIES_CACHE_MAX_SIZE_BYTES, EnvironmentConfig } from '../../Environment'
 import { DatabaseClient } from '../../adapters/database'
 import { AppComponents } from '../../types'
 import { getDeploymentsForActiveEntities, mapDeploymentsToEntities } from '../deployments'
@@ -11,6 +11,32 @@ import { ActiveEntities, isEntityPresent, isPointingToEntity, NotActiveEntity } 
 // cap total cached ids (memory) and, secondarily, the number of distinct cached URNs.
 const PREFIX_CACHE_MAX_TOTAL_IDS = 1_000_000
 const PREFIX_CACHE_MAX_ENTRIES = 10_000
+
+// Nominal size (bytes) charged to the 'NOT_ACTIVE_ENTITY' sentinel so negative-cache entries still
+// count toward the byte budget without being free.
+const NOT_ACTIVE_ENTITY_CACHE_SIZE = 1
+
+/**
+ * Approximate the retained size of a value cached in the active-entities cache, for the LRU's byte
+ * budget. The 'NOT_ACTIVE_ENTITY' sentinel is charged a flat nominal size; a present entity is
+ * proxied by the serialized length of its JSON, which the metadata dominates — and metadata is the
+ * field the per-pointer size check never bounds (the entity file is not counted), so it is what can
+ * grow without limit. This is serialized size, a proxy for retained heap, not heap itself: real heap
+ * is a small multiple of it (roughly 2x for profile-shaped data, more for structure-heavy metadata),
+ * which the ENTITIES_CACHE_MAX_SIZE_BYTES default accounts for. Cheap for normal KB-sized entities;
+ * O(n) only for the pathological large ones we specifically want to bound, and only once per insert.
+ */
+function estimateCachedEntitySize(value: Entity | NotActiveEntity): number {
+  if (!isEntityPresent(value)) return NOT_ACTIVE_ENTITY_CACHE_SIZE
+  try {
+    return Math.max(1, JSON.stringify(value).length)
+  } catch {
+    // The realistic throw here is "Invalid string length" on an enormous value — precisely the entity
+    // we must NOT cache. Charge the maximum so it routes to the "too large to cache" branch instead of
+    // failing open at a nominal size and caching the single largest value.
+    return Number.MAX_SAFE_INTEGER
+  }
+}
 
 /**
  * This component is in charge of:
@@ -33,8 +59,24 @@ export function createActiveEntitiesComponent(
   >
 ): ActiveEntities {
   const logger = components.logs.getLogger('ActiveEntities')
+  // Byte budget for the entity cache. Bounding only by entry count (`max`) let a few entities with
+  // oversized metadata retain gigabytes of heap (the per-pointer size check never counts the entity
+  // file, so metadata is unbounded at this layer). Bound total retained bytes via maxSize +
+  // sizeCalculation, exactly as the prefix caches below do; the entry cap stays as a secondary guard.
+  // Fall back to the default when unset or non-positive (e.g. a test env that only registers
+  // ENTITIES_CACHE_SIZE): a missing/zero budget would make lru-cache reject construction and make the
+  // guard in updateInCache reject every entity, silently disabling the cache.
+  const configuredEntitiesCacheMaxSizeBytes: number = components.env.getConfig(
+    EnvironmentConfig.ENTITIES_CACHE_MAX_SIZE_BYTES
+  )
+  const entitiesCacheMaxSizeBytes =
+    configuredEntitiesCacheMaxSizeBytes > 0
+      ? configuredEntitiesCacheMaxSizeBytes
+      : DEFAULT_ENTITIES_CACHE_MAX_SIZE_BYTES
   const cache = new LRU<string, Entity | NotActiveEntity>({
-    max: components.env.getConfig(EnvironmentConfig.ENTITIES_CACHE_SIZE)
+    max: components.env.getConfig(EnvironmentConfig.ENTITIES_CACHE_SIZE),
+    maxSize: entitiesCacheMaxSizeBytes,
+    sizeCalculation: estimateCachedEntitySize
   })
 
   // These prefix caches map a collection/third-party URN to an ARRAY of matching entity ids, so bounding
@@ -140,8 +182,29 @@ export function createActiveEntitiesComponent(
       entityIdByPointers.set(pointer, isEntityPresent(entity) ? entity.id : entity)
     }
     if (isEntityPresent(entity)) {
-      cache.set(entity.id, entity)
-      components.metrics.increment('dcl_entities_cache_storage_size', { entity_type: entity.type })
+      // Charge the entity's estimated bytes against the cache budget. An entity whose own metadata
+      // exceeds the whole budget is served from the DB on every request and never cached: this both
+      // avoids lru-cache throwing on a set larger than maxSize (which would break the read path) and
+      // stops one oversized entity from evicting every other cached entity.
+      const size = estimateCachedEntitySize(entity)
+      // Delete any existing entry under this id first — commonly a NOT_ACTIVE_ENTITY sentinel stored
+      // when the id was queried before this deployment landed. Two reasons: (1) growing a key already
+      // in the cache under lru-cache 7.8.2's maxSize can evict the very entry being updated and leave
+      // the byte accounting inconsistent; delete + insert sidesteps that path. (2) When the entity is
+      // over budget we skip the insert below, and a leftover sentinel would make withIds/withPointers
+      // report the now-active entity as absent without hitting the DB. A fresh delete fixes both.
+      cache.delete(entity.id)
+      if (size <= entitiesCacheMaxSizeBytes) {
+        cache.set(entity.id, entity, { size })
+        components.metrics.increment('dcl_entities_cache_storage_size', { entity_type: entity.type })
+      } else {
+        logger.warn('Entity too large to cache; serving from storage', {
+          entityId: entity.id,
+          entityType: entity.type,
+          size,
+          maxSize: entitiesCacheMaxSizeBytes
+        })
+      }
     }
   }
 
