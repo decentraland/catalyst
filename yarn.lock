@@ -680,7 +680,17 @@
     ajv "^8.17.1"
     ajv-formats "^3.0.1"
 
-"@dcl/schemas@^27.3.0", "@dcl/schemas@^27.5.0":
+"@dcl/schemas@^27.3.0":
+  version "27.4.0"
+  resolved "https://registry.yarnpkg.com/@dcl/schemas/-/schemas-27.4.0.tgz#54637f002a5f2add017411bc28055421830239d7"
+  integrity sha512-UoY1BjnK5Kwc1MsWnyN3nyhtAnkSNOfVg4UtVTQg0IhDhJNj7q6SOMYVQocRh/RwKYqGw8fsE32/FOr/MElNkA==
+  dependencies:
+    ajv "^8.11.0"
+    ajv-errors "^3.0.0"
+    ajv-keywords "^5.1.0"
+    mitt "^3.0.1"
+
+"@dcl/schemas@^27.5.0":
   version "27.5.0"
   resolved "https://registry.yarnpkg.com/@dcl/schemas/-/schemas-27.5.0.tgz#9ee68c703099179ae14de2cae1e32aa6695560cb"
   integrity sha512-B4HG4Yo8FqyxWAYSLF9i1hv4esnduXAUe71jBS9cxIjZHMKr9Ssm/JtQsg4b5Ok2R6Q6PmS7Yuhd/iVquVl1ZA==

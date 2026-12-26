@@ -42,6 +42,11 @@ import { createSnapshotsRepository } from './adapters/snapshots-repository'
 // =============================================================================
 import { createContentValidator } from './adapters/content-validator'
 import { createDatabaseComponent } from './adapters/database'
+import { createContentLocks } from './adapters/content-locks'
+import { createUploadBudget } from './adapters/upload-budget'
+import { createUploadSpool } from './adapters/upload-spool'
+import { createSourceUploadLimits } from './adapters/source-upload-limits'
+import { createDeploymentQuota } from './logic/deployment-quota'
 import { createDenylist } from './adapters/denylist'
 import { createDeployedEntitiesBloomFilter } from './adapters/deployed-entities-bloom-filter'
 import { createFailedDeployments } from './adapters/failed-deployments'
@@ -53,11 +58,14 @@ import { createSystemProperties } from './adapters/system-properties'
 // =============================================================================
 import { createActiveEntitiesComponent } from './logic/active-entities'
 import { createBatchDeployerComponent } from './logic/batch-deployer'
-import { splitByCommaTrimAndRemoveEmptyElements } from './logic/config-helpers'
+import { parseIpAllowlist, splitByCommaTrimAndRemoveEmptyElements } from './logic/config-helpers'
 import { createCrypto } from './logic/crypto'
 import { createContentCluster, createCustomDAOSource, createDAOSource } from './logic/peer-cluster'
 import { createDeploymentsComponent, retryFailedDeploymentExecution } from './logic/deployments'
 import { createDeploymentService } from './logic/deployment-service'
+import { createPartialDeployments } from './logic/partial-deployments'
+import { createDeploymentExemptions } from './logic/deployment-exemptions'
+import { createPendingDeploymentsRepository } from './adapters/pending-deployments-repository'
 import { createEntities } from './logic/entities'
 import { createGarbageCollectionComponent } from './logic/garbage-collection'
 import { createQueryParams } from './logic/query-params'
@@ -134,6 +142,8 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   const contentStorageFolder = path.join(env.getConfig(EnvironmentConfig.STORAGE_ROOT_FOLDER), 'contents')
   const tmpDownloadFolder = path.join(contentStorageFolder, '_tmp')
   await fs.mkdir(tmpDownloadFolder, { recursive: true })
+  // Per-request spools of POST /entities bodies, in a node-local folder this process owns.
+  const uploadSpool = await createUploadSpool({ env, metrics })
   const staticConfigs = {
     contentStorageFolder,
     tmpDownloadFolder
@@ -160,10 +170,12 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   // 4. Database + per-domain repositories
   // ---------------------------------------------------------------------------
   const database = await createDatabaseComponent({ logs, env, metrics })
+  const contentLocks = createContentLocks({ logs, env, metrics })
 
   const activeEntitiesRepository = createActiveEntitiesRepository()
   const contentFilesRepository = createContentFilesRepository()
   const deploymentsRepository = createDeploymentsRepository()
+  const pendingDeploymentsRepository = createPendingDeploymentsRepository()
   const pointersRepository = createPointersRepository()
   const snapshotsRepository = createSnapshotsRepository()
 
@@ -245,6 +257,8 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   // ---------------------------------------------------------------------------
   // 8. Deploy pipeline
   // ---------------------------------------------------------------------------
+  // Trusted client IPs and signer wallets exempt from the POST /entities deployment limits.
+  const deploymentExemptions = createDeploymentExemptions({ env, logs })
   const deployer = createDeploymentService({
     metrics,
     storage,
@@ -259,7 +273,29 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     denylist,
     deploymentsRepository,
     contentFilesRepository,
-    entities
+    pendingDeploymentsRepository,
+    entities,
+    deploymentExemptions
+  })
+
+  // Bounds regular deployments' files and partial batches' entity files read into memory.
+  const deploymentMemoryBudget = createUploadBudget({ env, metrics }, 'memory')
+  const partialDeployments = createPartialDeployments({
+    logs,
+    metrics,
+    env,
+    crypto,
+    storage,
+    database,
+    validator,
+    deployer,
+    entities,
+    deploymentsRepository,
+    pendingDeploymentsRepository,
+    contentFilesRepository,
+    contentLocks,
+    deploymentMemoryBudget,
+    deploymentExemptions
   })
 
   // ---------------------------------------------------------------------------
@@ -275,10 +311,13 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
       activeEntities,
       contentFilesRepository,
       deploymentsRepository,
-      snapshotsRepository
+      pendingDeploymentsRepository,
+      snapshotsRepository,
+      contentLocks
     },
     env.getConfig(EnvironmentConfig.GARBAGE_COLLECTION),
-    env.getConfig(EnvironmentConfig.PROFILE_DURATION)
+    env.getConfig(EnvironmentConfig.PROFILE_DURATION),
+    env.getConfig(EnvironmentConfig.PENDING_DEPLOYMENT_TTL)
   )
 
   const garbageCollectionJob = createJobComponent(
@@ -287,6 +326,18 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     env.getConfig(EnvironmentConfig.GARBAGE_COLLECTION_INTERVAL),
     {
       onError: (err) => logs.getLogger('GarbageCollectionJob').error(err as Error)
+    }
+  )
+
+  // Expiry of stale partial (pending) deployments. Kept separate from the GC sweep, which short-circuits
+  // when GARBAGE_COLLECTION is disabled — expiry must run on every node so staged uploads can't linger.
+  // The runner waits the interval after each run ends, so an unbounded run never overlaps the next.
+  const pendingDeploymentsCleanupJob = createJobComponent(
+    { logs },
+    partialDeployments.cleanupExpired,
+    env.getConfig(EnvironmentConfig.PENDING_DEPLOYMENTS_CLEANUP_INTERVAL),
+    {
+      onError: (err) => logs.getLogger('PendingDeploymentsCleanupJob').error(err as Error)
     }
   )
 
@@ -312,7 +363,8 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
       deployedEntitiesBloomFilter,
       storage,
       failedDeployments,
-      deploymentsRepository
+      deploymentsRepository,
+      contentLocks
     },
     {
       ignoredTypes: new Set(ignoredTypes),
@@ -489,11 +541,14 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   // 12. Rate limiting
   // ---------------------------------------------------------------------------
   // Its own cache instance: counter churn would evict whatever else shared the LRU. It has no
-  // lifecycle (no start/stop), so there is nothing to register for shutdown.
+  // lifecycle (no start/stop), so there is nothing to register for shutdown. Process-local, like the
+  // one content server per Catalyst node; a fleet sharing a limiter would swap in a shared store here,
+  // and the daily quota's exhausted-source markers follow it.
+  const rateLimitStore = createInMemoryCacheComponent({ max: RATE_LIMITER_CACHE_MAX_KEYS })
   const trustedClientIpHeader = env.getConfig<string | undefined>(EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER)
   const rateLimiterLogger = logs.getLogger('rate-limiter')
   const rateLimiter = createRateLimiterComponent<GlobalContext>(
-    { cache: createInMemoryCacheComponent({ max: RATE_LIMITER_CACHE_MAX_KEYS }), logs, metrics },
+    { cache: rateLimitStore, logs, metrics },
     {
       // Process-level only. A budget set here would become the default for every mount and for
       // `consume()`, so the endpoint's own lives at its mount in `controllers/routes.ts`.
@@ -505,15 +560,34 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     }
   )
 
+  const deploymentQuota = createDeploymentQuota({ env, logs, rateLimiter, rateLimitStore })
+
+  // Bound POST /entities bodies spooled to disk.
+  const uploadBudget = createUploadBudget({ env, metrics }, 'disk')
+  // One client source's share of the uploads in flight, taken before the body is read.
+  const sourceUploadLimits = createSourceUploadLimits({ env, metrics })
+
   // Warn at startup rather than per request: any client can send a forwarding header, so its
   // presence proves nothing and would let an outsider raise this.
   if (!trustedClientIpHeader) {
     rateLimiterLogger.warn(
-      'TRUSTED_CLIENT_IP_HEADER is unset, so POST /entities is rate limited by socket address. That is ' +
-        'correct only if this process is reached directly; behind a proxy every client shares one budget. ' +
-        'Watch the key_source label on rate_limiter_requests_total to tell which is happening.'
+      'TRUSTED_CLIENT_IP_HEADER is not set, so POST /entities and GET/HEAD /contents rate limits and per-source upload limits key ' +
+        'on the socket address. That is correct only if this process is reached directly; behind a proxy ' +
+        'every client shares one budget. Watch the key_source label on rate_limiter_requests_total to tell ' +
+        'which is happening.'
     )
   }
+
+  // DAO sync-peer exemption for the GET/HEAD /contents rate limit (mounted in controllers/routes.ts).
+  // Parsed and validated once at startup rather than per request. Invalid entries are dropped with a
+  // loud warning rather than failing boot: a typo'd exemption should not take the whole node down,
+  // but it must not fail silently either, since a dropped entry means that peer's next sync gets
+  // throttled instead of exempted.
+  const trustedSyncPeerIps: ReadonlySet<string> = parseIpAllowlist(
+    env.getConfig<string>(EnvironmentConfig.TRUSTED_SYNC_PEER_IPS),
+    'TRUSTED_SYNC_PEER_IPS',
+    rateLimiterLogger
+  )
 
   const buildInfo = {
     version: CURRENT_VERSION,
@@ -534,6 +608,7 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
   // Return
   // ---------------------------------------------------------------------------
   return {
+    contentLocks,
     activeEntities,
     activeEntitiesRepository,
     batchDeployer,
@@ -546,8 +621,11 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     denylistReloadJob,
     deployedEntitiesBloomFilter,
     deployer,
+    partialDeployments,
     deployments,
     deploymentsRepository,
+    pendingDeploymentsRepository,
+    pendingDeploymentsCleanupJob,
     downloadQueue,
     env,
     failedDeployments,
@@ -562,7 +640,13 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     migrationManager,
     pointersRepository,
     rateLimiter,
+    rateLimitStore,
+    deploymentQuota,
+    deploymentExemptions,
+    trustedSyncPeerIps,
     sequentialExecutor,
+    // Stopped after the server: stop runs in reverse key order.
+    uploadSpool,
     server,
     snapshotGenerationJob,
     snapshotsRepository,
@@ -573,6 +657,9 @@ export async function initComponentsWithEnv(env: Environment): Promise<AppCompon
     syncOrchestrator,
     systemProperties,
     tracer,
+    uploadBudget,
+    deploymentMemoryBudget,
+    sourceUploadLimits,
     validator,
     queryParams,
     entities,

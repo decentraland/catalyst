@@ -1,6 +1,8 @@
 import { EntityType, EthAddress } from '@dcl/schemas'
 import { IConfigComponent, ILoggerComponent } from '@well-known-components/interfaces'
 import ms from 'ms'
+import os from 'os'
+import path from 'path'
 import { initComponentsWithEnv } from './components'
 import { AppComponents, parseEntityType } from './types'
 
@@ -13,6 +15,16 @@ const DECENTRALAND_ADDRESS: EthAddress = '0x1337e0507eb4ab47e08a179573ed4533d9e2
 
 const DEFAULT_FOLDER_MIGRATION_MAX_CONCURRENCY = 1000
 export const DEFAULT_ENTITIES_CACHE_SIZE = 150000
+// Size budget for the active-entities cache. That cache stores whole parsed `Entity` objects
+// (metadata included), and bounding it only by entry count (`ENTITIES_CACHE_SIZE`) let a handful of
+// entities with oversized metadata retain gigabytes of heap — the per-pointer size check does not
+// count the entity file itself, so metadata size is effectively unbounded at the cache layer. Bound
+// the total instead; the entry cap stays as a secondary guard. The budget is measured in *serialized*
+// bytes (JSON length), a proxy for retained heap: real heap is a small multiple (~2x for profile-shaped
+// data, more for structure-heavy metadata). The default is deliberately conservative so that multiple
+// stays well under the 8 GiB heap (see `--max-old-space-size` in the Dockerfile); raise or lower it per
+// catalyst via env as the heap allows.
+export const DEFAULT_ENTITIES_CACHE_MAX_SIZE_BYTES = 512 * 1024 * 1024 // 512 MiB (serialized)
 // Default for PG_POOL_SIZE: max connections for the main pg pool. Sized above the deployment job
 // concurrency (batch deployer = 10) so concurrent deploy transactions — each holding a connection
 // for its whole tx — can't starve the read endpoints of connections. pg's own default is 10.
@@ -27,21 +39,48 @@ export function parsePgPoolSize(raw: string | undefined): number {
   return Number.isNaN(parsed) ? DEFAULT_PG_POOL_SIZE : Math.max(parsed, 1)
 }
 // HTTP-layer DoS guard for POST /entities uploads. The per-entity business limits live in
-// `@dcl/content-validator` (e.g. 15 MB/parcel for scenes) and run *after* the body is buffered,
-// so these caps only bound how much an unauthenticated client can stream into memory per request.
+// `@dcl/content-validator` (e.g. 15 MB/parcel for scenes) and run *after* the body is received,
+// so these caps only bound how much an unauthenticated client can make the server spool per request.
 // Generous on purpose; tune via env on catalysts that accept very large multi-parcel scenes.
 export const DEFAULT_MAX_UPLOAD_FILE_SIZE = 100 * 1024 * 1024 // 100 MB per file
 export const DEFAULT_MAX_UPLOAD_FILE_COUNT = 3000
-export const DEFAULT_MAX_UPLOAD_FIELD_COUNT = 100 // non-file form fields (e.g. entityId + auth-chain links)
-export const DEFAULT_MAX_UPLOAD_FIELD_SIZE = 100 * 1024 // 100 KB per field value
+// Non-file form fields: entityId, partial and type/payload/signature for each of the 10 auth-chain links
+// the deploy handler accepts. Values are at most a few KiB (an EIP-1654 signature), so a request holds
+// at most 32 x 32 KiB = 1 MiB of fields in memory.
+export const DEFAULT_MAX_UPLOAD_FIELD_COUNT = 2 + 3 * 10
+export const DEFAULT_MAX_UPLOAD_FIELD_SIZE = 32 * 1024 // bytes per field value
 // Cumulative cap across every file + field in a single upload. `MAX_UPLOAD_FILE_SIZE` bounds one
 // file and `MAX_UPLOAD_FILE_COUNT` bounds the count, but their product (the only implicit ceiling)
-// is huge, and this wrapper buffers files in memory — so without a total cap one request could try
-// to buffer hundreds of GB. The validator's size check is *per pointer*, so a legitimate multi-parcel
-// scene can be several GB; this default is deliberately generous (and `MAX_UPLOAD_TOTAL_SIZE`-tunable)
-// to bound the pathological case without rejecting large estate deployments. Streaming uploads to
-// disk (instead of buffering) would remove the memory exposure entirely and is the proper follow-up.
+// is huge, so without a total cap one request could try to spool hundreds of GB. The validator's size
+// check is *per pointer*, so a legitimate multi-parcel scene can be several GB; this default is
+// deliberately generous (and `MAX_UPLOAD_TOTAL_SIZE`-tunable) to bound the pathological case without
+// rejecting large estate deployments. It counts file and field bytes; the body may exceed it by the
+// multipart framing of its parts, which is bounded per part and never spooled.
 export const DEFAULT_MAX_UPLOAD_TOTAL_SIZE = 2 * 1024 * 1024 * 1024 // 2 GiB total per request
+
+// Aggregate bound on POST /entities bodies spooled to temporary files at once across all clients, each
+// file charged 16 KiB on top of its bytes so it also bounds inodes. It must fit one maximum-size request
+// (MAX_UPLOAD_TOTAL_SIZE plus the charge for MAX_UPLOAD_FILE_COUNT files); unset, it is this default or that
+// size, whichever is larger. A partial upload counts once against the per-IP daily quota below, and its
+// batches are bounded by this budget, its per-source share and their account's byte quotas.
+export const DEFAULT_MAX_IN_FLIGHT_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024 // 4 GiB
+// Aggregate bound on regular deployment files read into memory at once. Partial batches stream their
+// content from disk; only their entity file counts, held until the batch is staged. It must fit one MAX_UPLOAD_TOTAL_SIZE
+// request; unset, it is this default or MAX_UPLOAD_TOTAL_SIZE, whichever is larger.
+export const DEFAULT_MAX_IN_MEMORY_DEPLOYMENT_BYTES = 2 * 1024 * 1024 * 1024 // 2 GiB
+// Least any POST /entities request reserves from MAX_IN_FLIGHT_UPLOAD_BYTES, covering its per-request overhead
+// (form fields, parser buffers, open spool files, the socket), so that budget also bounds concurrency: 256 small uploads by default.
+export const DEFAULT_MIN_UPLOAD_RESERVATION_BYTES = 16 * 1024 * 1024 // 16 MiB
+// One client source's share of the budget above, applied before the body is read: a body that never
+// completes is never authenticated or counted, so per-source concurrency is what bounds slow senders.
+// The per-source byte share (MAX_IN_FLIGHT_UPLOAD_BYTES_PER_SOURCE) defaults to MAX_UPLOAD_TOTAL_SIZE.
+export const DEFAULT_MAX_CONCURRENT_UPLOADS_PER_SOURCE = 4
+export const DEFAULT_MAX_PENDING_UPLOADS_PER_POINTER = 4
+// A body still arriving after this is aborted with 408, so slow senders can't hold upload slots.
+export const DEFAULT_MULTIPART_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000
+// POST /entities bodies are spooled on node-local disk: spool ownership is only provable within one host.
+// Its contents are managed by the upload spool; only the marked process folders it creates are ever reclaimed.
+export const DEFAULT_UPLOAD_SPOOL_FOLDER = path.join(os.tmpdir(), 'catalyst-uploads')
 
 // Body cap for the JSON endpoints that buffer the whole request into memory before validating it
 // (POST /entities/active). The schema's `maxItems: 1000` can't help because JSON parsing happens
@@ -59,8 +98,41 @@ export const DEFAULT_POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS = 60
 
 // Daily quota for POST /entities. A second, independent rate-limit bucket that caps the total
 // number of deployments a single IP can make in a 24-hour rolling window. This catches attackers
-// who stay just below the per-minute burst limit but sustain high volume over hours.
+// who stay just below the per-minute burst limit but sustain high volume over hours. It counts regular
+// deployments and partial uploads (once, when created); once an IP has spent it, its requests are
+// rejected before their body is read unless they declare a partial batch with `?partial=true`.
 export const DEFAULT_POST_ENTITIES_DAILY_QUOTA_MAX = 300
+
+// Per-client request budget for GET/HEAD /contents/:hashId. Added after the 2026-10-04 incident
+// where a single unaffiliated IP bulk-downloaded a node's entire content store (~490k requests,
+// ~38 GB) over several hours: nginx's `limit_req` zones on `/content/*` are keyed on `$uri`, so a
+// bootstrap-style client requesting a different hash every time never repeats a key and never
+// trips them — see the note on `DEFAULT_POST_ENTITIES_RATE_LIMIT_MAX` above, which is the same
+// gap for POST. The burst budget was raised from 300 to 1000 req/min after a review of 429s across the
+// `peer*` hosts showed regular residential and mobile-ISP clients reaching ~400-1,000 content requests in
+// a single minute while loading scenes. Bulk scripts sit well above that (~1.9k-8k req/min), and the hourly
+// and daily quotas below still bound any sustained crawler such as the 2026-10-04 incident (~1,000-2,700
+// req/min), so only the short burst allowance grows. Tune per node if it hosts an unusually large catch-up load.
+export const DEFAULT_CONTENT_GET_RATE_LIMIT_MAX = 1000
+export const DEFAULT_CONTENT_GET_RATE_LIMIT_WINDOW_SECONDS = 60
+
+// Hourly and daily quotas for GET/HEAD /contents/:hashId, independent buckets layered on top of the
+// per-minute limit above (the same burst + quota pairing POST /entities uses). The per-minute limit
+// alone still lets a client that paces itself pull ~430k files a day — close to the whole 2026-10-04
+// incident in one day — and crawlers seen after it stayed well under any per-minute limit while
+// running around the clock. Only requests that reach the content server count (cached responses are
+// served by the CDN), and the busiest non-peer client observed on peer-eu1 sent ~2k such requests in
+// a whole day, so these leave ~10x headroom while turning a full-store bootstrap from hours into weeks.
+export const DEFAULT_CONTENT_GET_HOURLY_QUOTA_MAX = 3000
+export const DEFAULT_CONTENT_GET_DAILY_QUOTA_MAX = 20000
+
+// IPv6 clients are counted per network of this prefix length rather than per address: a single host
+// is usually routed a whole /64, so keying on the full address lets it rotate addresses and get a
+// fresh budget each time (the 2026-10-04 crawler's user agent was later seen arriving over IPv6).
+// 128 restores per-address counting. Some hosting providers (e.g. DigitalOcean) carve one /64 into
+// small per-server slices, so unrelated servers there can share a budget; narrow this (e.g. 124) on a
+// node where that becomes a problem. Listed sync peers are exempted before any counting happens.
+export const DEFAULT_CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH = 64
 
 /**
  * Parse a non-negative integer env var, falling back to `defaultValue` when it is unset/empty.
@@ -88,6 +160,28 @@ function parseNonNegativeIntEnv(name: string, defaultValue: number): number {
 }
 
 /**
+ * Collects the `<prefix><ENTITY_TYPE>` env vars into a map keyed by entity type. Suffixes that are not
+ * an entity type are skipped with a warning (no logger exists while the config is being built).
+ */
+function parseEntityTypeEnvMap(
+  prefix: string,
+  parseValue: (name: string, value: string) => number
+): Map<EntityType, number> {
+  const result = new Map<EntityType, number>()
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!name.startsWith(prefix) || !value) continue
+    const suffix = name.slice(prefix.length)
+    const type = parseEntityType(suffix)
+    if (!type) {
+      console.warn(`Ignoring ${name}: "${suffix}" is not an entity type`)
+      continue
+    }
+    result.set(type, parseValue(name, value))
+  }
+  return result
+}
+
+/**
  * Like `parseNonNegativeIntEnv` but rejects `0`. For a rate limit neither bound may be zero: a `max`
  * of 0 rejects every request and a window of 0 is not a window at all. Flooring up to 1 (as
  * `ENTITIES_CACHE_SIZE` does) would turn a typo into a 1-request-per-window outage that looks like
@@ -102,17 +196,20 @@ function parsePositiveIntEnv(name: string, defaultValue: number): number {
 }
 
 /**
- * Reads an optional HTTP header name, returning `undefined` when unset/empty so the consumer keeps
- * its own default. Trimmed because a padded header name is not merely unmatched — `Headers.get`
- * rejects it outright.
+ * Reads an optional HTTP header name, returning `undefined` when unset or empty. Trimmed because a padded
+ * header name is not merely unmatched — `Headers.get` rejects it outright.
  */
-function parseOptionalHeaderNameEnv(name: string): string | undefined {
-  const trimmed = process.env[name]?.trim()
-  if (trimmed === undefined || trimmed === '') {
+function parseHeaderNameEnv(name: string): string | undefined {
+  const raw = process.env[name]
+  if (raw === undefined) {
+    return undefined
+  }
+  const trimmed = raw.trim()
+  if (trimmed === '') {
     return undefined
   }
   if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(trimmed)) {
-    throw new Error(`Invalid ${name}: expected an HTTP header name but got "${process.env[name]}"`)
+    throw new Error(`Invalid ${name}: expected an HTTP header name but got "${raw}"`)
   }
   return trimmed
 }
@@ -127,6 +224,17 @@ function parseOptionalNonNegativeIntEnv(name: string): number | undefined {
     return undefined
   }
   return parseNonNegativeIntEnv(name, 0)
+}
+
+/**
+ * Like `parseOptionalNonNegativeIntEnv` but rejects `0`, for a bound whose default the consumer derives.
+ */
+function parseOptionalPositiveIntEnv(name: string): number | undefined {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') {
+    return undefined
+  }
+  return parsePositiveIntEnv(name, 0)
 }
 
 /**
@@ -296,6 +404,14 @@ export enum EnvironmentConfig {
   PG_POOL_SIZE,
   GARBAGE_COLLECTION,
   GARBAGE_COLLECTION_INTERVAL,
+  PENDING_DEPLOYMENT_TTL,
+  PENDING_DEPLOYMENTS_CLEANUP_INTERVAL,
+  MAX_PENDING_DEPLOYMENTS_PER_DEPLOYER,
+  MAX_PENDING_UPLOADS_PER_POINTER,
+  MAX_PENDING_BYTES_PER_DEPLOYER,
+  MAX_PENDING_BYTES,
+  MAX_PARTIAL_UPLOAD_BYTES_PER_MINUTE,
+  CONTENT_LOCK_CONNECTIONS,
   BLOOM_FILTER_EXPECTED_ELEMENTS,
   SEQUENTIAL_TASK_CONCURRENCY,
   ENTITIES_CACHE_CONTROL_MAX_AGE,
@@ -306,6 +422,7 @@ export enum EnvironmentConfig {
   SYNC_STREAM_TIMEOUT,
   CONTENT_SERVER_ADDRESS,
   ENTITIES_CACHE_SIZE,
+  ENTITIES_CACHE_MAX_SIZE_BYTES,
   BLOCKS_L1_SUBGRAPH_URL,
   BLOCKS_L2_SUBGRAPH_URL,
   VALIDATE_API,
@@ -322,6 +439,13 @@ export enum EnvironmentConfig {
   MAX_UPLOAD_FIELD_COUNT,
   MAX_UPLOAD_FIELD_SIZE,
   MAX_UPLOAD_TOTAL_SIZE,
+  MAX_IN_FLIGHT_UPLOAD_BYTES,
+  MAX_IN_MEMORY_DEPLOYMENT_BYTES,
+  MIN_UPLOAD_RESERVATION_BYTES,
+  MAX_CONCURRENT_UPLOADS_PER_SOURCE,
+  MAX_IN_FLIGHT_UPLOAD_BYTES_PER_SOURCE,
+  MULTIPART_UPLOAD_TIMEOUT_MS,
+  UPLOAD_SPOOL_FOLDER,
   MAX_ACTIVE_ENTITIES_BODY_SIZE,
 
   // Per-client rate limit on POST /entities. The header is deliberately not scoped to this endpoint:
@@ -330,6 +454,16 @@ export enum EnvironmentConfig {
   POST_ENTITIES_RATE_LIMIT_WINDOW_SECONDS,
   POST_ENTITIES_DAILY_QUOTA_MAX,
   TRUSTED_CLIENT_IP_HEADER,
+
+  // Per-client rate limit on GET/HEAD /contents/:hashId, and the sync-peer exemption for it.
+  CONTENT_GET_RATE_LIMIT_MAX,
+  CONTENT_GET_RATE_LIMIT_WINDOW_SECONDS,
+  CONTENT_GET_HOURLY_QUOTA_MAX,
+  CONTENT_GET_DAILY_QUOTA_MAX,
+  CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH,
+  TRUSTED_SYNC_PEER_IPS,
+  TRUSTED_DEPLOYER_IPS,
+  EXEMPT_DEPLOYER_ADDRESSES,
 
   SUBGRAPH_COMPONENT_RETRIES,
   SUBGRAPH_COMPONENT_QUERY_TIMEOUT,
@@ -545,7 +679,40 @@ export class EnvironmentBuilder {
       () => process.env.GARBAGE_COLLECTION === 'true'
     )
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.GARBAGE_COLLECTION_INTERVAL, () =>
-      parseMsEnv('GARBAGE_COLLECTION_INTERVAL', ms('6h'))
+      // The sweep is incremental (overwrites since its watermark), so its cost tracks deploy volume.
+      parseMsEnv('GARBAGE_COLLECTION_INTERVAL', ms('1h'))
+    )
+    // How long a partial (multi-request) deployment may stay pending before it is reclaimed. Anchors
+    // both the deployment-TTL check for staged uploads and the expiry job that deletes stale rows.
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.PENDING_DEPLOYMENT_TTL, () =>
+      parseMsEnv('PENDING_DEPLOYMENT_TTL', ms('1h'))
+    )
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.PENDING_DEPLOYMENTS_CLEANUP_INTERVAL, () =>
+      // Expired uploads stay charged against quotas until reclaimed, so reclaim them soon after expiry.
+      parseMsEnv('PENDING_DEPLOYMENTS_CLEANUP_INTERVAL', ms('5m'))
+    )
+    // Max pending (partial) uploads per deployer, including expired ones awaiting cleanup.
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_PENDING_DEPLOYMENTS_PER_DEPLOYER, () =>
+      parsePositiveIntEnv('MAX_PENDING_DEPLOYMENTS_PER_DEPLOYER', 10)
+    )
+    // Max live pending uploads holding any one parcel, across deployers; one deployer gets all but one of them.
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_PENDING_UPLOADS_PER_POINTER, () =>
+      parsePositiveIntEnv('MAX_PENDING_UPLOADS_PER_POINTER', DEFAULT_MAX_PENDING_UPLOADS_PER_POINTER)
+    )
+    // Bytes uploads hold (all but already-published content) per deployer and per server; expired uploads stay charged until cleanup.
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_PENDING_BYTES_PER_DEPLOYER, () =>
+      parsePositiveIntEnv('MAX_PENDING_BYTES_PER_DEPLOYER', 1024 ** 3)
+    )
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_PENDING_BYTES, () =>
+      parsePositiveIntEnv('MAX_PENDING_BYTES', 50 * 1024 ** 3)
+    )
+    // Accepted partial batch bytes per deployer per fixed one-minute window, retries included.
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_PARTIAL_UPLOAD_BYTES_PER_MINUTE, () =>
+      parsePositiveIntEnv('MAX_PARTIAL_UPLOAD_BYTES_PER_MINUTE', 512 * 1024 ** 2)
+    )
+    // Connections of the dedicated upload/GC advisory-lock pool, on top of PG_POOL_SIZE.
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.CONTENT_LOCK_CONNECTIONS, () =>
+      parsePositiveIntEnv('CONTENT_LOCK_CONNECTIONS', 16)
     )
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.BLOOM_FILTER_EXPECTED_ELEMENTS, () => {
       const parsed = parseInt(process.env.BLOOM_FILTER_EXPECTED_ELEMENTS ?? '', 10)
@@ -617,39 +784,28 @@ export class EnvironmentBuilder {
       Math.max(1, parseNonNegativeIntEnv('ENTITIES_CACHE_SIZE', DEFAULT_ENTITIES_CACHE_SIZE))
     )
 
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.ENTITIES_CACHE_MAX_SIZE_BYTES, () =>
+      // Floored at 1: lru-cache rejects a 0/negative `maxSize` at construction.
+      Math.max(1, parseNonNegativeIntEnv('ENTITIES_CACHE_MAX_SIZE_BYTES', DEFAULT_ENTITIES_CACHE_MAX_SIZE_BYTES))
+    )
+
     /*
      * These are configured as 'DEPLOYMENT_RATE_LIMIT_MAX_{ENTITY_TYPE}=MAX_SIZE'.
      * For example: 'DEPLOYMENT_RATE_LIMIT_MAX_PROFILE=300'
      */
-    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.DEPLOYMENT_RATE_LIMIT_MAX, () => {
-      const rateLimitMaxConfig: Map<EntityType, number> = new Map(
-        Object.entries(process.env)
-          .filter(([name, value]) => name.startsWith('DEPLOYMENT_RATE_LIMIT_MAX_') && !!value)
-          .map(([name]) => {
-            // Strict parse (same rules as parseNonNegativeIntEnv, which reads process.env[name]) so a
-            // mistyped value like "1_000" or "256MB" is rejected rather than silently truncated to a
-            // far-too-low rate-limit cap.
-            const parsed = parseNonNegativeIntEnv(name, 0)
-            return [parseEntityType(name.replace('DEPLOYMENT_RATE_LIMIT_MAX_', '')) as EntityType, parsed]
-          })
-      )
-      return rateLimitMaxConfig ?? new Map()
-    })
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.DEPLOYMENT_RATE_LIMIT_MAX, () =>
+      // Strict parse (same rules as parseNonNegativeIntEnv, which reads process.env[name]) so a
+      // mistyped value like "1_000" or "256MB" is rejected rather than silently truncated to a
+      // far-too-low rate-limit cap.
+      parseEntityTypeEnvMap('DEPLOYMENT_RATE_LIMIT_MAX_', (name) => parseNonNegativeIntEnv(name, 0))
+    )
     /*
      * These are configured as 'DEPLOYMENT_RATE_LIMIT_TTL_{ENTITY_TYPE}=MAX_SIZE'.
      * For example: 'DEPLOYMENT_RATE_LIMIT_TTL_PROFILE=1m'
      */
-    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.DEPLOYMENT_RATE_LIMIT_TTL, () => {
-      const rateLimitTtlConfig: Map<EntityType, number> = new Map(
-        Object.entries(process.env)
-          .filter(([name, value]) => name.startsWith('DEPLOYMENT_RATE_LIMIT_TTL_') && !!value)
-          .map(([name, value]) => [
-            parseEntityType(name.replace('DEPLOYMENT_RATE_LIMIT_TTL_', '')) as EntityType,
-            ms(value ?? '1m')
-          ])
-      )
-      return rateLimitTtlConfig ?? new Map()
-    })
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.DEPLOYMENT_RATE_LIMIT_TTL, () =>
+      parseEntityTypeEnvMap('DEPLOYMENT_RATE_LIMIT_TTL_', (_name, value) => ms(value))
+    )
 
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.VALIDATE_API, () => process.env.VALIDATE_API == 'true')
 
@@ -683,6 +839,36 @@ export class EnvironmentBuilder {
       parseNonNegativeIntEnv('MAX_UPLOAD_TOTAL_SIZE', DEFAULT_MAX_UPLOAD_TOTAL_SIZE)
     )
 
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_IN_FLIGHT_UPLOAD_BYTES, () =>
+      parseOptionalPositiveIntEnv('MAX_IN_FLIGHT_UPLOAD_BYTES')
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_IN_MEMORY_DEPLOYMENT_BYTES, () =>
+      parseOptionalPositiveIntEnv('MAX_IN_MEMORY_DEPLOYMENT_BYTES')
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MIN_UPLOAD_RESERVATION_BYTES, () =>
+      parsePositiveIntEnv('MIN_UPLOAD_RESERVATION_BYTES', DEFAULT_MIN_UPLOAD_RESERVATION_BYTES)
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_CONCURRENT_UPLOADS_PER_SOURCE, () =>
+      parsePositiveIntEnv('MAX_CONCURRENT_UPLOADS_PER_SOURCE', DEFAULT_MAX_CONCURRENT_UPLOADS_PER_SOURCE)
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_IN_FLIGHT_UPLOAD_BYTES_PER_SOURCE, () =>
+      parseOptionalNonNegativeIntEnv('MAX_IN_FLIGHT_UPLOAD_BYTES_PER_SOURCE')
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MULTIPART_UPLOAD_TIMEOUT_MS, () =>
+      parsePositiveIntEnv('MULTIPART_UPLOAD_TIMEOUT_MS', DEFAULT_MULTIPART_UPLOAD_TIMEOUT_MS)
+    )
+
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.UPLOAD_SPOOL_FOLDER,
+      () => process.env.UPLOAD_SPOOL_FOLDER || DEFAULT_UPLOAD_SPOOL_FOLDER
+    )
+
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.MAX_ACTIVE_ENTITIES_BODY_SIZE, () =>
       // No flooring: createBodySizeLimitMiddleware rejects a value < 1 loudly at startup. Flooring a
       // mistaken 0 up to 1 would instead install a silent 1-byte cap that rejects every request.
@@ -701,10 +887,71 @@ export class EnvironmentBuilder {
       parsePositiveIntEnv('POST_ENTITIES_DAILY_QUOTA_MAX', DEFAULT_POST_ENTITIES_DAILY_QUOTA_MAX)
     )
 
-    // Unset is correct for a directly exposed server. Behind a proxy it must name the header that
-    // proxy writes, or every client shares one bucket — see the startup warning in `components.ts`.
+    // No default: only the deployment knows which header its proxy overwrites (catalyst-owner: x-real-ip).
+    // Unset, the limits key on the socket address.
     this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.TRUSTED_CLIENT_IP_HEADER, () =>
-      parseOptionalHeaderNameEnv('TRUSTED_CLIENT_IP_HEADER')
+      parseHeaderNameEnv('TRUSTED_CLIENT_IP_HEADER')
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.CONTENT_GET_RATE_LIMIT_MAX, () =>
+      parsePositiveIntEnv('CONTENT_GET_RATE_LIMIT_MAX', DEFAULT_CONTENT_GET_RATE_LIMIT_MAX)
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.CONTENT_GET_RATE_LIMIT_WINDOW_SECONDS, () =>
+      parsePositiveIntEnv('CONTENT_GET_RATE_LIMIT_WINDOW_SECONDS', DEFAULT_CONTENT_GET_RATE_LIMIT_WINDOW_SECONDS)
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.CONTENT_GET_HOURLY_QUOTA_MAX, () =>
+      parsePositiveIntEnv('CONTENT_GET_HOURLY_QUOTA_MAX', DEFAULT_CONTENT_GET_HOURLY_QUOTA_MAX)
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.CONTENT_GET_DAILY_QUOTA_MAX, () =>
+      parsePositiveIntEnv('CONTENT_GET_DAILY_QUOTA_MAX', DEFAULT_CONTENT_GET_DAILY_QUOTA_MAX)
+    )
+
+    this.registerConfigIfNotAlreadySet(env, EnvironmentConfig.CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH, () => {
+      const prefixLength = parsePositiveIntEnv(
+        'CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH',
+        DEFAULT_CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH
+      )
+      if (prefixLength > 128) {
+        throw new Error(
+          `Invalid CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH: expected 1-128 but got "${process.env.CONTENT_GET_RATE_LIMIT_IPV6_PREFIX_LENGTH}"`
+        )
+      }
+      return prefixLength
+    })
+
+    // Comma-separated IPs exempt from the GET/HEAD /contents rate limit above: the real egress
+    // addresses of known DAO Catalyst sync peers, so a full resync/bootstrap is never throttled.
+    // Deliberately IPs, not the DAO peers' hostnames: most are Cloudflare-proxied, so resolving
+    // their hostname would yield a shared Cloudflare edge address rather than that peer's own
+    // address, and allowlisting a Cloudflare edge range would exempt nearly anyone behind
+    // Cloudflare — the same hole this limit exists to close. Populate from the peer's real egress
+    // IP (visible in access logs once it syncs) rather than DNS. Empty by default: no exemptions
+    // until an operator opts a peer in.
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.TRUSTED_SYNC_PEER_IPS,
+      () => process.env.TRUSTED_SYNC_PEER_IPS ?? ''
+    )
+
+    // Comma-separated client IPs exempt from the per-IP POST /entities limits: the burst limit, the daily
+    // deployment quota and the per-source upload limits. For a trusted service that deploys on behalf of
+    // many users from one egress IP. Resolved like every other limit (see TRUSTED_CLIENT_IP_HEADER).
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.TRUSTED_DEPLOYER_IPS,
+      () => process.env.TRUSTED_DEPLOYER_IPS ?? ''
+    )
+
+    // Comma-separated signer wallets (the auth chain's owner address) exempt from the deployment limits
+    // keyed on the deployer: the daily deployment quota, the per-pointer deployment rate limit and the
+    // per-account partial upload quotas. Only granted once the deployment's signature is verified.
+    this.registerConfigIfNotAlreadySet(
+      env,
+      EnvironmentConfig.EXEMPT_DEPLOYER_ADDRESSES,
+      () => process.env.EXEMPT_DEPLOYER_ADDRESSES ?? ''
     )
 
     this.registerConfigIfNotAlreadySet(
