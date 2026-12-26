@@ -199,10 +199,7 @@ describe('when validating the signature of a deployment through the content vali
       const result = await validator.validate(deployment)
 
       expect(result).toEqual(
-        validationFailed(
-          'The signature is invalid. ERROR. Link type: ECDSA_SIGNED_ENTITY. Invalid signer address. ' +
-            `Expected: . Actual: ${ephemeral.address.toLowerCase()}.`
-        )
+        validationFailed('The signature is invalid. ERROR: Scoped logins are not accepted without a service identifier')
       )
     })
   })
@@ -216,10 +213,7 @@ describe('when validating the signature of a deployment through the content vali
       const result = await validator.validate(deployment)
 
       expect(result).toEqual(
-        validationFailed(
-          'The signature is invalid. ERROR. Link type: ECDSA_SIGNED_ENTITY. Invalid signer address. ' +
-            `Expected: . Actual: ${ephemeral.address.toLowerCase()}.`
-        )
+        validationFailed('The signature is invalid. ERROR: Scoped logins are not accepted without a service identifier')
       )
     })
   })
